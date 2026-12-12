@@ -51,7 +51,7 @@ def new_state():
     return {"state": "absent", "event_seq": 0, "arrived_at": None,
             "taken_at": None, "last_event": 0.0,
             "present_streak": 0, "absent_streak": 0,
-            "history": [], "taken_reason": "",
+            "history": [], "taken_reason": "", "presence_verified": False,
             # multi-parcel: running baselines of the parcel pile size (px area)
             # and blob count while present; a sustained jump in either means
             # "another parcel added" (flat = area, stacked = blob count).
@@ -126,7 +126,16 @@ def confirm_arrived(history, now):
     """
     lookback = float(CFG.get("arrived_lookback_s", 180))
     recent = [h for h in history if now - h["ts"] <= lookback]
-    cands = [h for h in recent if h["usable"] and h["cand"] and h.get("centroid")]
+    cands = []
+    prev = now
+    for h in reversed(recent):
+        if (not h["usable"] or not h["cand"] or not h.get("centroid")
+                or prev - h["ts"] > 1.6 * CFG["grab_interval_s"]
+                or h.get("mode") != recent[-1].get("mode")):
+            break
+        cands.append(h)
+        prev = h["ts"]
+    cands.reverse()
     if len(cands) < int(CFG.get("arrived_min_cand", 4)):
         return False, "few_cand=%d" % len(cands)
     pts = [h["centroid"] for h in cands]
@@ -340,6 +349,18 @@ def post_to_ha(payload, retries=3):
     return 0
 
 
+def is_candidate(score, blobs):
+    if not blobs:
+        return False
+    if score >= CFG["candidate_score"]:
+        return True
+    # A compact parcel can occupy too little of the whole ROI.
+    area, _, _, _, w, h, *_ = max(blobs, key=lambda b: b[0])
+    return bool(score >= CFG.get("small_min_score", 1.0)
+                and area >= CFG.get("small_min_area", 400)
+                and area >= 0.42 * w * h and 0.5 <= w / h <= 2.0)
+
+
 def analyze(img, baselines, mask, weight):
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     sat = float(hsv[:, :, 1].mean())
@@ -406,7 +427,7 @@ def analyze(img, baselines, mask, weight):
 
     changed = bw > 0
     score = 100.0 * float(np.sum(changed * weight)) / max(float(np.count_nonzero(mask)), 1)
-    candidate = bool(score >= CFG["candidate_score"] and blobs)
+    candidate = is_candidate(score, blobs)
     # Total changed area (px) of all surviving blobs — a size measure of the
     # parcel pile, used to detect "another parcel added" while already present.
     total_area = int(sum(b[0] for b in blobs))
@@ -451,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.2")
+            body = dict(st, version="1.2.3")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -552,6 +573,7 @@ def main():
                     arrived, areason = confirm_arrived(STATE["history"], now)
                     if arrived:
                         STATE["state"] = "present"
+                        STATE["presence_verified"] = True
                         STATE["arrived_at"] = now_str()
                         STATE["event_seq"] += 1
                         STATE["last_event"] = now
@@ -565,6 +587,8 @@ def main():
                         event = "arrived"
                         log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
                 elif STATE["state"] == "present":
+                    if not STATE["presence_verified"] and confirm_arrived(h, now)[0]:
+                        STATE["presence_verified"] = True
                     samples = STATE["area_samples"]
                     more = False
                     if not r["candidate"] or not r["centroid"]:
@@ -577,7 +601,7 @@ def main():
                         if cool or not more:
                             STATE["area_baseline"] = area
                             STATE["nb_baseline"] = count
-                    if more and cool:
+                    if more and cool and STATE["presence_verified"]:
                         samples.clear()
                         # A new parcel appeared on top of / beside the pile.
                         STATE["event_seq"] += 1
@@ -590,15 +614,19 @@ def main():
                     STATE["taken_reason"] = reason
                     if confirmed:
                         STATE["state"] = "absent"
-                        STATE["taken_at"] = now_str()
-                        STATE["event_seq"] += 1
-                        STATE["last_event"] = now
+                        if STATE["presence_verified"]:
+                            STATE["taken_at"] = now_str()
+                            STATE["event_seq"] += 1
+                            STATE["last_event"] = now
+                            event = "taken"
+                            log.info("EVENT taken (seq=%d) %s", STATE["event_seq"], reason)
+                        else:
+                            log.info("Cleared unverified legacy presence without notification")
+                        STATE["presence_verified"] = False
                         STATE["history"] = []
                         STATE["area_baseline"] = 0
                         STATE["area_samples"] = []
                         STATE["nb_baseline"] = -1
-                        event = "taken"
-                        log.info("EVENT taken (seq=%d) %s", STATE["event_seq"], reason)
 
                 # Slowly adapt the baseline only while the door is clearly empty.
                 b = BASELINES[mode]

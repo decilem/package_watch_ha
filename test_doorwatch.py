@@ -7,8 +7,15 @@ import unittest
 root = Path(__file__).parent
 CFG = json.loads((root / "config.example.json").read_text())
 tree = ast.parse((root / "doorwatch.py").read_text(encoding="utf8"))
+# Exercise the actual transition block without I/O or notification delivery.
+transition = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
+                  and isinstance(n.test, ast.Name) and n.test.id == "usable")
+end = next(i for i, node in enumerate(transition.body)
+           if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+           and node.targets[0].id == "b")
+transition = compile(ast.Module(transition.body[:end], type_ignores=[]), "doorwatch.py", "exec")
 tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and n.name.startswith("confirm_")]
+             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state"))]
 exec(compile(tree, "doorwatch.py", "exec"))
 
 
@@ -46,3 +53,32 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(confirm_arrived(h, 90)[0])
         h[-1]["usable"] = False
         self.assertFalse(confirm_arrived(h, 90)[0])
+
+    def test_small_parcel(self):
+        box = (833, 1, 124, 95, 38, 38, 142, 113)
+        self.assertTrue(is_candidate(1.58, [box]))
+        self.assertFalse(is_candidate(0.03, []))
+        self.assertFalse(is_candidate(1.58, [(440, 1, 0, 0, 15, 45)]))
+        self.assertFalse(is_candidate(1.58, [(200, 1, 0, 0, 15, 15)]))
+
+    def test_replay(self):
+        import logging
+        for legacy in (True, False):
+            state = new_state()
+            if legacy:
+                state["state"] = "present"
+            events = []
+            for i, visible in enumerate(([False]*6 if legacy else [True]*4 + [False]*6)):
+                now = 1000 + i*30
+                h = state["history"]
+                center = (142,113) if visible else None
+                h.append(dict(ts=now, cand=visible, centroid=center, usable=True,
+                              mode="night", switch=False))
+                r = dict(candidate=visible, centroid=center, blobs=int(visible), total_area=833)
+                env = dict(globals(), STATE=state, event="", r=r, h=h, now=now,
+                           now_str=lambda: str(now), log=logging.getLogger())
+                exec(transition, env)
+                if env["event"]:
+                    events.append(env["event"])
+            self.assertEqual(events, [] if legacy else ["arrived", "taken"])
+            self.assertEqual(state["state"], "absent")
