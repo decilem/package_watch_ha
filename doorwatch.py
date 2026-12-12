@@ -117,6 +117,39 @@ def save_state(st):
     tmp.replace(APP / "state.json")
 
 
+def confirm_arrived(history, now):
+    """Stillness-based 'parcel arrived' confirmation.
+
+    A person walking past produces a high score too, so score alone is not
+    enough. The key discriminator is that a parcel *stays put* while a person
+    *moves through the frame*. Require a sustained window of candidate frames
+    whose largest-blob centroid barely drifts across frames:
+
+      1. at least N candidate frames inside the lookback window;
+      2. the candidate frames' centroids stay within a max drift distance
+         (in pixels) of each other -- i.e. the object did not move;
+      3. the window spans a minimum time (so we watch it long enough).
+
+    Returns (confirmed: bool, reason: str).
+    """
+    lookback = float(CFG.get("arrived_lookback_s", 180))
+    recent = [h for h in history if now - h["ts"] <= lookback]
+    cands = [h for h in recent if h["cand"] and h.get("centroid")]
+    if len(cands) < int(CFG.get("arrived_min_cand", 4)):
+        return False, "few_cand=%d" % len(cands)
+    pts = [h["centroid"] for h in cands]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    # Max pairwise centre drift in pixels.
+    drift = max(max(xs) - min(xs), max(ys) - min(ys))
+    if drift > float(CFG.get("arrived_max_drift", 24.0)):
+        return False, "moved=%.0fpx" % drift
+    span = cands[-1]["ts"] - cands[0]["ts"]
+    if span < float(CFG.get("arrived_min_span_s", 90)):
+        return False, "short_span=%.0fs" % span
+    return True, "still(drift=%.0fpx cand=%d span=%.0fs)" % (drift, len(cands), span)
+
+
 def build_masks():
     roi = np.zeros((H, W), np.uint8)
     pts = np.array([[int(x * W), int(y * H)] for x, y in CFG["roi_polygon"]], np.int32)
@@ -322,7 +355,8 @@ def analyze(img, baselines, mask, weight):
             continue
         cx, cy = cents[i]
         wz = float(weight[min(H - 1, int(cy)), min(W - 1, int(cx))])
-        blobs.append((int(area), wz, int(x), int(y), int(bw_), int(bh_)))
+        blobs.append((int(area), wz, int(x), int(y), int(bw_), int(bh_),
+                      float(cx), float(cy)))
 
     changed = bw > 0
     score = 100.0 * float(np.sum(changed * weight)) / max(float(np.count_nonzero(mask)), 1)
@@ -330,16 +364,23 @@ def analyze(img, baselines, mask, weight):
 
     dbg = cv2.cvtColor(c8, cv2.COLOR_GRAY2BGR)
     dbg[changed] = (dbg[changed] * 0.45 + np.array([20, 20, 200], np.float32) * 0.55).astype(np.uint8)
-    for area, wz, x, y, bw_, bh_ in blobs:
+    for area, wz, x, y, bw_, bh_, _cx, _cy in blobs:
         cv2.rectangle(dbg, (x, y), (x + bw_, y + bh_), (0, 220, 0), 1)
     cv2.putText(dbg, "%s score=%.2f cand=%s q=%s blobs=%d sat=%.1f" %
                 (mode, score, candidate, quality, len(blobs), sat),
                 (4, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
     dbg = cv2.resize(dbg, (W * 2, H * 2), interpolation=cv2.INTER_NEAREST)
 
+    # Centroid of the largest blob (for stillness tracking across frames).
+    centroid = None
+    if blobs:
+        big = max(blobs, key=lambda b: b[0])
+        centroid = (big[6], big[7])
+
     return {"mode": mode, "sat": sat, "quality": quality, "candidate": candidate,
             "score": round(score, 3), "blobs": len(blobs), "debug": dbg,
-            "cur_n": cur_n, "base": base, "diff": diff, "changed": changed}
+            "cur_n": cur_n, "base": base, "diff": diff, "changed": changed,
+            "centroid": centroid}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -430,6 +471,7 @@ def main():
             h = STATE["history"]
             h.append({"ts": now, "mode": mode, "cand": bool(r["candidate"]),
                       "score": r["score"], "usable": usable,
+                      "centroid": r.get("centroid"),
                       "switch": (mode != last_mode_before if last_mode_before is not None
                                  else False)})
             max_h = int(CFG.get("history_max_frames", 240))
@@ -445,16 +487,20 @@ def main():
                     STATE["present_streak"] = 0
 
                 cool = now - float(STATE["last_event"]) >= float(CFG["event_min_interval_s"])
-                if STATE["state"] == "absent" and STATE["present_streak"] >= CFG["n_present"] and cool:
-                    STATE["state"] = "present"
-                    STATE["arrived_at"] = now_str()
-                    STATE["event_seq"] += 1
-                    STATE["last_event"] = now
-                    STATE["history"] = []  # start collecting taken-evidence fresh
-                    STATE["taken_reason"] = ""
-                    event = "arrived"
-                    log.info("EVENT arrived (seq=%d score=%.2f blobs=%d)",
-                             STATE["event_seq"], r["score"], r["blobs"])
+                if STATE["state"] == "absent" and cool:
+                    # Stillness-based arrived: a parcel must stay put across a
+                    # window of frames, not just score high once (person walking
+                    # past would otherwise false-trigger).
+                    arrived, areason = confirm_arrived(STATE["history"], now)
+                    if arrived:
+                        STATE["state"] = "present"
+                        STATE["arrived_at"] = now_str()
+                        STATE["event_seq"] += 1
+                        STATE["last_event"] = now
+                        STATE["history"] = []  # start collecting taken-evidence fresh
+                        STATE["taken_reason"] = ""
+                        event = "arrived"
+                        log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
                 elif STATE["state"] == "present" and cool:
                     # Evidence-based taken: never trust a lone low night-vision
                     # score. Require a sustained absence cross-checked by lit

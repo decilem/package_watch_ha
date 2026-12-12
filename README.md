@@ -94,6 +94,7 @@ embed 颜色：到达=绿 `0x2ECC71`，收走=蓝 `0x3498DB`，默认=橙 `0xE67
 | `diff_threshold` / `min_area` / `min_extent` | 差分灵敏度与变化块形状过滤 |
 | `candidate_score` / `n_present` / `n_absent` | 判定为有/无包裹的分数阈值与连续帧数 |
 | `mode_freeze_s` | 昼夜模式切换后的冻结时长 |
+| `arrived_lookback_s` / `arrived_min_cand` / `arrived_max_drift` / `arrived_min_span_s` | 到达判定的历史窗口、最少候选帧数、中心点最大漂移（px）、最小时间跨度 —— 用"位置静止"验证物体是真包裹而非路过的人 |
 | `taken_lookback_s` / `taken_min_usable` / `taken_min_span_s` / `taken_day_proof` | 收走判定的历史窗口、可用帧数、跨度、白天证据要求 |
 | `transient_score_guard` / `history_max_frames` | 瞬态高分过滤 / 历史缓冲上限 |
 

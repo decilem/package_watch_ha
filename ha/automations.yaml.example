@@ -1,9 +1,9 @@
 - id: doorwatch_grab_frame
   alias: 门口抓帧（供包裹判定）
-  description: 每 10 秒把 Surveillance Station 的门口画面写到 /config/www，供软路由判定服务读取
+  description: 每 30 秒把 Surveillance Station 的门口画面写到 /config/www，供软路由判定服务读取
   triggers:
     - trigger: time_pattern
-      seconds: "/10"
+      seconds: "/30"
   actions:
     - action: camera.snapshot
       target:

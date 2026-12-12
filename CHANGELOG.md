@@ -13,6 +13,19 @@
 ### Changed
 - `CHANGELOG.md` 增加 `Agent` / `Model` 开发信息字段，用于记录每次变更由哪个智能体、哪个模型完成。
 
+### Changed（包裹到达判定：位置静止验证，修复"人路过"误报）
+- **拍照频率 10s → 30s**：HA 抓帧自动化 `seconds` 由 `/10` 改 `/30`；`config` 的 `grab_interval_s` 同步改 30。
+- **到达判定重写**：新增 `confirm_arrived(history, now)`，用"位置静止"取代"连续高分"——
+  滑动窗口内需 ≥ `arrived_min_cand`（4）帧候选、候选块中心点漂移 ≤ `arrived_max_drift`（24px）、
+  且跨越 ≥ `arrived_min_span_s`（90s），三者同时满足才算包裹到达，杜绝人路过（位置会移动）造成的误报。
+- **`analyze()` 输出变化块中心点**：`blobs` 增加 `(cx, cy)`，并返回最大变化块的 `centroid`；
+  帧历史 `history` 记录新增 `centroid` 字段，供静止判定使用。
+- 新增配置键：`arrived_lookback_s`、`arrived_min_cand`、`arrived_max_drift`、`arrived_min_span_s`。
+
+### 开发信息
+- Agent: WorkBuddy
+- Model: 腾讯混元 Hunyuan（Tencent Hunyuan Hy）
+
 ## [1.0.0] - 2026-12-12
 
 首个正式版本：门口包裹检测 + 双渠道通知，完成脱敏整理并开源准备。
