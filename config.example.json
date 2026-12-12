@@ -1,0 +1,49 @@
+{
+  "port": 8765,
+  "ha_host": "192.168.1.10",
+  "ha_ssh_port": 22,
+  "ha_www": "/config/www",
+  "ha_webhook_id": "doorwatch_parcel_event",
+  "grab_interval_s": 10,
+  "work": [480, 270],
+  "sat_threshold": 12,
+  "roi_polygon": [
+    [0.10, 0.30], [0.12, 0.15], [0.28, 0.06], [0.50, 0.05],
+    [0.68, 0.10], [0.78, 0.25], [0.79, 0.50], [0.78, 0.72],
+    [0.65, 0.88], [0.45, 0.93], [0.28, 0.88], [0.18, 0.78], [0.12, 0.60]
+  ],
+  "exclude_rects": [
+    [0.075, 0.015, 0.560, 0.125],
+    [0.205, 0.720, 0.335, 1.000],
+    [0.550, 0.000, 1.000, 0.350],
+    [0.650, 0.720, 1.000, 1.000],
+    [0.000, 0.000, 0.100, 1.000],
+    [0.000, 0.930, 0.220, 1.000]
+  ],
+  "weight_zones": [
+    {"rect": [0.170, 0.130, 0.510, 0.500], "weight": 1.00},
+    {"rect": [0.050, 0.360, 0.200, 0.760], "weight": 0.85}
+  ],
+  "weight_other": 0.55,
+  "diff_threshold": 22,
+  "min_area": 160,
+  "min_extent": 0.28,
+  "min_ratio": 0.30,
+  "max_ratio": 3.50,
+  "candidate_score": 2.0,
+  "n_present": 3,
+  "n_absent": 5,
+  "min_sharpness": 12.0,
+  "mode_freeze_s": 150,
+  "event_min_interval_s": 240,
+  "taken_lookback_s": 300,
+  "taken_min_usable": 5,
+  "taken_min_span_s": 120,
+  "taken_after_switch_s": 60,
+  "taken_day_proof": 2,
+  "transient_score_guard": 15,
+  "history_max_frames": 240,
+  "baseline_alpha": 0.02,
+  "baseline_save_every_s": 600,
+  "upload_every_s": 60
+}

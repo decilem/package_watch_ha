@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""doorwatch - fixed-view front-door parcel presence detector.
+
+Grabs one RTSP frame per cycle, compares it against a day/night baseline
+inside a masked ROI, filters change blobs by shape, and drives a debounced
+absent -> present -> absent state machine. Exposes /state, /snapshot.jpg,
+/debug.jpg over HTTP and mirrors snapshots into HA's /config/www via SSH.
+"""
+import base64
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import cv2
+import imageio_ffmpeg
+import numpy as np
+import paramiko
+
+APP = Path("/app")
+CFG = json.loads((APP / "config.json").read_text("utf-8"))
+W, H = CFG["work"]
+PORT = int(CFG.get("port", 8765))
+RTSP = os.environ.get("DOORCAM_RTSP", "")
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+K3 = np.ones((3, 3), np.uint8)
+K5 = np.ones((5, 5), np.uint8)
+K7 = np.ones((7, 7), np.uint8)
+
+logging.basicConfig(stream=sys.stdout, level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("doorwatch")
+
+state_lock = threading.Lock()
+latest = {"jpg": b"", "debug": b"", "score": 0.0, "mode": "unknown",
+          "quality": "starting", "candidate": False, "blobs": 0,
+          "sat": 0.0, "last_check": "", "event": ""}
+
+
+def now_str():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def new_state():
+    return {"state": "absent", "event_seq": 0, "arrived_at": None,
+            "taken_at": None, "last_event": 0.0,
+            "present_streak": 0, "absent_streak": 0,
+            "history": [], "taken_reason": ""}
+
+
+def load_state():
+    p = APP / "state.json"
+    if p.exists():
+        try:
+            st = json.loads(p.read_text("utf-8"))
+            # migrate: ensure new fields exist even on an old state.json
+            for k, v in new_state().items():
+                st.setdefault(k, v)
+            return st
+        except Exception:
+            pass
+    return new_state()
+
+
+def confirm_taken(history, now):
+    """Evidence-based 'parcel taken' confirmation.
+
+    A single low score is not enough: motion-sensor lighting can flip the
+    camera to night-vision and briefly drop the score, which used to trigger
+    a false 'taken'. Require a sustained, cross-checked absence inside the
+    recent history window:
+
+      1. no 'candidate=True' (parcel seen) frames in the whole window;
+      2. at least N usable 'day' frames that all judged empty -- the sensor
+         light only turns on when a person approaches, so whoever removed a
+         parcel must have triggered a lit (colour) frame;
+      3. the usable evidence spans a minimum time (not an instant);
+      4. no day/night switch too recently (ISP still settling).
+
+    Returns (confirmed: bool, reason: str).
+    """
+    lookback = float(CFG.get("taken_lookback_s", 300))
+    recent = [h for h in history if now - h["ts"] <= lookback]
+    usable = [h for h in recent if h["usable"]]
+    if len(usable) < int(CFG.get("taken_min_usable", 5)):
+        return False, "few_usable=%d" % len(usable)
+    # A motion-sensor light flipping on produces a 1-2 frame score spike
+    # (38-60) that is NOT a real parcel. Ignore those transient cand frames so
+    # frequent passers-by can't indefinitely postpone a genuine 'taken'.
+    guard = float(CFG.get("transient_score_guard", 15))
+    real_sightings = [h for h in usable
+                      if h["cand"] and h.get("score", 0.0) < guard]
+    if real_sightings:
+        return False, "candidate_in_window"
+    span = usable[-1]["ts"] - usable[0]["ts"]
+    if span < float(CFG.get("taken_min_span_s", 120)):
+        return False, "short_span=%.0fs" % span
+    switches = [h["ts"] for h in recent if h["switch"]]
+    last_sw = max(switches) if switches else 0.0
+    if now - last_sw < float(CFG.get("taken_after_switch_s", 60)):
+        return False, "recent_switch=%.0fs" % (now - last_sw)
+    day = [h for h in usable if h["mode"] == "day"]
+    if len(day) < int(CFG.get("taken_day_proof", 2)):
+        return False, "no_day_proof=%d" % len(day)
+    return True, "confirmed(day=%d span=%.0fs)" % (len(day), span)
+
+
+def save_state(st):
+    tmp = APP / "state.json.tmp"
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(APP / "state.json")
+
+
+def build_masks():
+    roi = np.zeros((H, W), np.uint8)
+    pts = np.array([[int(x * W), int(y * H)] for x, y in CFG["roi_polygon"]], np.int32)
+    cv2.fillPoly(roi, [pts], 255)
+    excl = np.zeros((H, W), np.uint8)
+    for x1, y1, x2, y2 in CFG["exclude_rects"]:
+        cv2.rectangle(excl, (int(x1 * W), int(y1 * H)),
+                      (int(x2 * W), int(y2 * H)), 255, -1)
+    mask = cv2.bitwise_and(roi, cv2.bitwise_not(excl))
+    weight = np.full((H, W), float(CFG["weight_other"]), np.float32)
+    for z in CFG["weight_zones"]:
+        x1, y1, x2, y2 = z["rect"]
+        weight[int(y1 * H):int(y2 * H), int(x1 * W):int(x2 * W)] = z["weight"]
+    return mask, weight
+
+
+def load_baseline(mode):
+    p = APP / "baselines" / (mode + ".jpg")
+    if p.exists():
+        b = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        if b is not None and b.shape == (H, W):
+            return cv2.GaussianBlur(b, (3, 3), 0).astype(np.float32)
+    return None
+
+
+def save_baseline(mode, arr):
+    d = APP / "baselines"
+    d.mkdir(exist_ok=True)
+    cv2.imwrite(str(d / (mode + ".jpg")), np.clip(arr, 0, 255).astype(np.uint8),
+                [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+
+def grab_frame():
+    """Read the frame that HA just wrote via camera.snapshot, over SSH."""
+    raw, mtime = uploader.get_with_mtime("door_watch.jpg")
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("HA snapshot is not a decodable JPEG")
+    return img, max(0.0, time.time() - float(mtime))
+
+
+def encode_jpeg(img, width=1280, quality=82):
+    h, w = img.shape[:2]
+    if w > width:
+        img = cv2.resize(img, (width, int(h * width / w)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise RuntimeError("jpeg encode failed")
+    return buf.tobytes()
+
+
+class HAChannel:
+    """Bidirectional JPEG channel to HA's /config/www over one SSH connection."""
+
+    def __init__(self):
+        self.client = None
+        self.key_path = APP / ".ssh" / "ha_key"
+
+    def _connect(self):
+        c = paramiko.SSHClient()
+        c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        key = paramiko.Ed25519Key.from_private_key_file(str(self.key_path))
+        c.connect(CFG["ha_host"], port=int(CFG["ha_ssh_port"]), username="root",
+                  pkey=key, timeout=10, look_for_keys=False, allow_agent=False,
+                  banner_timeout=10)
+        return c
+
+    def _reset(self):
+        try:
+            if self.client:
+                self.client.close()
+        except Exception:
+            pass
+        self.client = None
+
+    def _ensure(self):
+        if self.client is None:
+            self.client = self._connect()
+        return self.client
+
+    def _path(self, name):
+        return CFG["ha_www"].rstrip("/") + "/" + name
+
+    def get_with_mtime(self, name):
+        if not self.key_path.exists():
+            raise RuntimeError("HA SSH key missing")
+        try:
+            c = self._ensure()
+            p = self._path(name)
+            _, stdout, stderr = c.exec_command(
+                "stat -c %%Y %s; base64 %s" % (p, p), timeout=25)
+            out = stdout.read()
+            rc = stdout.channel.recv_exit_status()
+            if rc != 0 or not out:
+                raise RuntimeError("read %s failed rc=%s %s" % (
+                    name, rc, stderr.read().decode("utf-8", "ignore")[:150]))
+            head, payload = out.split(b"\n", 1)
+            return base64.b64decode(payload), int(head.strip())
+        except Exception:
+            self._reset()
+            raise
+
+    def put(self, data, name):
+        if not self.key_path.exists():
+            return False
+        try:
+            c = self._ensure()
+            p = self._path(name)
+            stdin, stdout, stderr = c.exec_command("base64 -d > %s" % p, timeout=20)
+            stdin.write(base64.b64encode(data).decode("ascii"))
+            stdin.close()
+            rc = stdout.channel.recv_exit_status()
+            if rc != 0:
+                raise RuntimeError(stderr.read().decode("utf-8", "ignore")[:200])
+            return True
+        except Exception as e:
+            log.warning("HA snapshot upload failed: %s", e)
+            self._reset()
+            return False
+
+
+uploader = HAChannel()
+
+
+def post_to_ha(payload, retries=3):
+    """Fire-and-forget webhook to HA; no token required."""
+    url = "http://%s:%s/api/webhook/%s" % (
+        CFG["ha_host"], CFG.get("ha_port", 80),
+        CFG.get("ha_webhook_id", "doorwatch_parcel_event"))
+    data = json.dumps(payload).encode("utf-8")
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(
+                url, data=data, headers={"Content-Type": "application/json"},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return r.status
+        except Exception as e:
+            log.warning("HA webhook post failed (attempt %d/%d): %s",
+                        attempt + 1, retries, e)
+            if attempt + 1 < retries:
+                time.sleep(3)
+    return 0
+
+
+def analyze(img, baselines, mask, weight):
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    sat = float(hsv[:, :, 1].mean())
+    mode = "day" if sat > CFG["sat_threshold"] else "night"
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    cur = cv2.resize(gray, (W, H), interpolation=cv2.INTER_AREA).astype(np.float32)
+    cur = cv2.GaussianBlur(cur, (3, 3), 0)
+    base = baselines.get(mode)
+    if base is None:
+        baselines[mode] = cur.copy()
+        save_baseline(mode, cur)
+        log.info("initialized %s baseline from current frame", mode)
+        return {"mode": mode, "sat": sat, "quality": "baseline_init",
+                "candidate": False, "score": 0.0, "blobs": 0, "debug": None,
+                "cur_n": cur, "base": cur, "diff": np.zeros((H, W), np.uint8),
+                "changed": np.zeros((H, W), bool)}
+
+    m = mask > 0
+    sharp = float(cv2.Laplacian(np.clip(cur, 0, 255).astype(np.uint8), cv2.CV_64F).var())
+    med = float(np.median(cur[m]))
+    quality = "ok"
+    if sharp < CFG["min_sharpness"]:
+        quality = "blurry"
+    elif med < 22 or med > 235:
+        quality = "exposure"
+
+    bv, cv = base[m], cur[m]
+    mb, mc = float(np.median(bv)), float(np.median(cv))
+    sb, sc = float(np.std(bv)), float(np.std(cv))
+    scale = 1.0 if sc < 1 else min(1.4, max(0.7, sb / sc))
+    cur_n = np.clip((cur - mc) * scale + mb, 0, 255)
+    c8, b8 = cur_n.astype(np.uint8), np.clip(base, 0, 255).astype(np.uint8)
+
+    diff = cv2.absdiff(c8, b8)
+    _, bw = cv2.threshold(diff, int(CFG["diff_threshold"]), 255, cv2.THRESH_BINARY)
+    bw = cv2.bitwise_and(bw, mask)
+    bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, K3)
+    bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, K5)
+
+    ec = cv2.Canny(c8, 45, 110)
+    eb = cv2.Canny(b8, 45, 110)
+    new_edges = cv2.bitwise_and(ec, cv2.bitwise_not(eb))
+    support = cv2.dilate(bw, K7)
+    comb = cv2.bitwise_or(bw, cv2.bitwise_and(new_edges, support))
+    comb = cv2.bitwise_and(comb, mask)
+
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(comb, 8)
+    blobs = []
+    for i in range(1, n):
+        x, y, bw_, bh_, area = stats[i]
+        ratio = bw_ / max(bh_, 1)
+        extent = area / max(bw_ * bh_, 1)
+        if area < CFG["min_area"]:
+            continue
+        if ratio < CFG["min_ratio"] or ratio > CFG["max_ratio"]:
+            continue
+        if extent < CFG["min_extent"]:
+            continue
+        cx, cy = cents[i]
+        wz = float(weight[min(H - 1, int(cy)), min(W - 1, int(cx))])
+        blobs.append((int(area), wz, int(x), int(y), int(bw_), int(bh_)))
+
+    changed = bw > 0
+    score = 100.0 * float(np.sum(changed * weight)) / max(float(np.count_nonzero(mask)), 1)
+    candidate = bool(score >= CFG["candidate_score"] and blobs)
+
+    dbg = cv2.cvtColor(c8, cv2.COLOR_GRAY2BGR)
+    dbg[changed] = (dbg[changed] * 0.45 + np.array([20, 20, 200], np.float32) * 0.55).astype(np.uint8)
+    for area, wz, x, y, bw_, bh_ in blobs:
+        cv2.rectangle(dbg, (x, y), (x + bw_, y + bh_), (0, 220, 0), 1)
+    cv2.putText(dbg, "%s score=%.2f cand=%s q=%s blobs=%d sat=%.1f" %
+                (mode, score, candidate, quality, len(blobs), sat),
+                (4, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (255, 255, 255), 1, cv2.LINE_AA)
+    dbg = cv2.resize(dbg, (W * 2, H * 2), interpolation=cv2.INTER_NEAREST)
+
+    return {"mode": mode, "sat": sat, "quality": quality, "candidate": candidate,
+            "score": round(score, 3), "blobs": len(blobs), "debug": dbg,
+            "cur_n": cur_n, "base": base, "diff": diff, "changed": changed}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, body, ctype, code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        with state_lock:
+            snap = dict(latest)
+            st = dict(STATE)
+        path = self.path.split("?")[0]
+        if path in ("/state", "/state.json"):
+            body = dict(st)
+            body.pop("history", None)  # keep /state lightweight
+            body.update({k: snap[k] for k in
+                         ("score", "mode", "quality", "candidate", "blobs",
+                          "sat", "last_check", "event")})
+            self._send(json.dumps(body, ensure_ascii=False).encode(), "application/json")
+        elif path in ("/snapshot.jpg", "/snapshot"):
+            self._send(snap["jpg"] or b"", "image/jpeg",
+                       200 if snap["jpg"] else 503)
+        elif path in ("/debug.jpg", "/debug"):
+            self._send(snap["debug"] or b"", "image/jpeg",
+                       200 if snap["debug"] else 503)
+        elif path == "/health":
+            self._send(b"ok", "text/plain")
+        else:
+            self._send(b"not found", "text/plain", 404)
+
+
+STATE = load_state()
+MASK, WEIGHT = build_masks()
+BASELINES = {"day": load_baseline("day"), "night": load_baseline("night")}
+
+
+def main():
+    global STATE
+    if not uploader.key_path.exists():
+        log.error("HA SSH key missing, aborting")
+        return
+    interval = float(CFG["grab_interval_s"])
+    last_mode = None
+    freeze_until = 0.0
+    last_baseline_save = time.time()
+    last_heartbeat = 0.0
+    log.info("doorwatch starting; work=%dx%d roi_px=%d day_base=%s night_base=%s",
+             W, H, int(np.count_nonzero(MASK)),
+             BASELINES["day"] is not None, BASELINES["night"] is not None)
+
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("HTTP listening on %d", PORT)
+
+    while True:
+        t0 = time.time()
+        event = ""
+        try:
+            img, snap_age = grab_frame()
+            r = analyze(img, BASELINES, MASK, WEIGHT)
+            now = time.time()
+            mode = r["mode"]
+
+            quality = r["quality"]
+            last_mode_before = last_mode
+            if last_mode is None:
+                last_mode = mode
+            elif mode != last_mode:
+                freeze_until = now + float(CFG["mode_freeze_s"])
+                log.info("day/night switch %s -> %s, freezing %.0fs",
+                         last_mode, mode, CFG["mode_freeze_s"])
+                last_mode = mode
+                quality = "mode_switch"
+            if snap_age > 90:
+                quality = "stale_snapshot"
+                log.warning("HA snapshot is %.0fs old, freezing", snap_age)
+
+            usable = (quality == "ok" and now >= freeze_until)
+            # Record this frame into the rolling history used by confirm_taken.
+            # 'switch' marks the exact frame a day/night transition happened.
+            h = STATE["history"]
+            h.append({"ts": now, "mode": mode, "cand": bool(r["candidate"]),
+                      "score": r["score"], "usable": usable,
+                      "switch": (mode != last_mode_before if last_mode_before is not None
+                                 else False)})
+            max_h = int(CFG.get("history_max_frames", 240))
+            if len(h) > max_h:
+                del h[:-max_h]
+
+            if usable:
+                if r["candidate"]:
+                    STATE["present_streak"] += 1
+                    STATE["absent_streak"] = 0
+                else:
+                    STATE["absent_streak"] += 1
+                    STATE["present_streak"] = 0
+
+                cool = now - float(STATE["last_event"]) >= float(CFG["event_min_interval_s"])
+                if STATE["state"] == "absent" and STATE["present_streak"] >= CFG["n_present"] and cool:
+                    STATE["state"] = "present"
+                    STATE["arrived_at"] = now_str()
+                    STATE["event_seq"] += 1
+                    STATE["last_event"] = now
+                    STATE["history"] = []  # start collecting taken-evidence fresh
+                    STATE["taken_reason"] = ""
+                    event = "arrived"
+                    log.info("EVENT arrived (seq=%d score=%.2f blobs=%d)",
+                             STATE["event_seq"], r["score"], r["blobs"])
+                elif STATE["state"] == "present" and cool:
+                    # Evidence-based taken: never trust a lone low night-vision
+                    # score. Require a sustained absence cross-checked by lit
+                    # (day) frames in the recent history window.
+                    confirmed, reason = confirm_taken(STATE["history"], now)
+                    STATE["taken_reason"] = reason
+                    if confirmed:
+                        STATE["state"] = "absent"
+                        STATE["taken_at"] = now_str()
+                        STATE["event_seq"] += 1
+                        STATE["last_event"] = now
+                        STATE["history"] = []
+                        event = "taken"
+                        log.info("EVENT taken (seq=%d) %s", STATE["event_seq"], reason)
+
+                # Slowly adapt the baseline only while the door is clearly empty.
+                b = BASELINES[mode]
+                if (STATE["state"] == "absent" and not r["candidate"]
+                        and r["score"] < CFG["candidate_score"] * 0.3):
+                    stable = (r["diff"] < 8) & (MASK > 0)
+                    a = float(CFG["baseline_alpha"])
+                    b[stable] = b[stable] * (1 - a) + r["cur_n"][stable] * a
+                    BASELINES[mode] = b
+                if now - last_baseline_save > float(CFG["baseline_save_every_s"]):
+                    save_baseline(mode, BASELINES[mode])
+                    last_baseline_save = now
+
+            if event:
+                save_state(STATE)
+            elif int(now) % 60 < interval:
+                save_state(STATE)
+
+            jpg = encode_jpeg(img)
+            dbg_jpg = (cv2.imencode(".jpg", r["debug"])[1].tobytes()
+                       if r["debug"] is not None else b"")
+            with state_lock:
+                latest.update({"jpg": jpg, "debug": dbg_jpg,
+                               "score": r["score"], "mode": mode,
+                               "quality": quality, "candidate": r["candidate"],
+                               "blobs": r["blobs"], "sat": round(r["sat"], 1),
+                               "last_check": now_str(), "event": event})
+
+            if event:
+                # Snapshot first, then notify, so the push always has its image.
+                uploader.put(jpg, "door_package_last.jpg")
+                post_to_ha({"event": event, "state": STATE["state"],
+                            "seq": STATE["event_seq"],
+                            "arrived_at": STATE["arrived_at"],
+                            "taken_at": STATE["taken_at"],
+                            "score": r["score"], "mode": mode,
+                            "last_check": now_str()})
+            if now - last_heartbeat > 60:
+                post_to_ha({"event": "", "state": STATE["state"],
+                            "seq": STATE["event_seq"], "score": r["score"],
+                            "mode": mode, "quality": quality,
+                            "last_check": now_str()}, retries=1)
+                last_heartbeat = now
+
+            log.info("mode=%s sat=%.1f score=%.2f cand=%s blobs=%d q=%s "
+                     "state=%s p%d/a%d seq=%d",
+                     mode, r["sat"], r["score"], r["candidate"], r["blobs"],
+                     quality, STATE["state"], STATE["present_streak"],
+                     STATE["absent_streak"], STATE["event_seq"])
+        except Exception as e:
+            log.exception("cycle failed: %s", e)
+            with state_lock:
+                latest["quality"] = "error"
+        time.sleep(max(0.5, interval - (time.time() - t0)))
+
+
+if __name__ == "__main__":
+    main()

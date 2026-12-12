@@ -1,0 +1,25 @@
+# Home Assistant configuration — doorwatch related parts only.
+# Merge these blocks into your existing configuration.yaml.
+
+# ---- doorwatch: front-door parcel detection ----
+input_boolean:
+  door_package_present:
+    name: 门口有包裹
+    icon: mdi:package-variant-closed
+  door_package_mute:
+    name: 门口包裹提醒静音
+    icon: mdi:bell-off
+
+# Optional: group your phone notification services. Replace the service name
+# below with your own mobile_app_* notify service (from Settings > Mobile App).
+notify:
+  - platform: group
+    name: family_all
+    services:
+      - service: mobile_app_your_phone
+
+# ---- doorwatch: Discord push ----
+# The script reads the bot token from a file/env, never from this YAML.
+# Set DISCORD_CHANNEL_ID either in the wrapper script or as a HA env var.
+shell_command:
+  discord_notify: /config/scripts/discord_notify.sh "{{ title }}" "{{ message }}" "{{ image }}"

@@ -1,0 +1,75 @@
+- id: doorwatch_grab_frame
+  alias: 门口抓帧（供包裹判定）
+  description: 每 10 秒把 Surveillance Station 的门口画面写到 /config/www，供软路由判定服务读取
+  triggers:
+    - trigger: time_pattern
+      seconds: "/10"
+  actions:
+    - action: camera.snapshot
+      target:
+        entity_id: camera.ke_ting_tpcam_door
+      data:
+        filename: /config/www/door_watch.jpg
+
+- id: doorwatch_parcel_event
+  alias: 门口包裹事件（到达 / 收走）
+  description: 接收软路由判定服务的 webhook，同步状态并给全家人推送
+  triggers:
+    - trigger: webhook
+      webhook_id: doorwatch_parcel_event
+      allowed_methods:
+        - POST
+      local_only: true
+  conditions:
+    - condition: template
+      value_template: "{{ trigger.json is defined and trigger.json.state is defined }}"
+  actions:
+    - choose:
+        - conditions:
+            - condition: template
+              value_template: "{{ trigger.json.state == 'present' }}"
+          sequence:
+            - action: input_boolean.turn_on
+              target:
+                entity_id: input_boolean.door_package_present
+      default:
+        - action: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.door_package_present
+    - condition: template
+      value_template: "{{ trigger.json.event in ['arrived', 'taken'] }}"
+    - condition: state
+      entity_id: input_boolean.door_package_mute
+      state: "off"
+    - choose:
+        - conditions:
+            - condition: template
+              value_template: "{{ trigger.json.event == 'arrived' }}"
+          sequence:
+            - action: notify.family_all
+              data:
+                title: 包裹到了
+                message: "门口检测到包裹（{{ trigger.json.last_check or now().strftime('%H:%M') }}）"
+                data:
+                  image: /local/door_package_last.jpg
+                  tag: door_package
+            - action: shell_command.discord_notify
+              continue_on_error: true
+              data:
+                title: 包裹到了
+                message: "门口检测到包裹（{{ trigger.json.last_check or now().strftime('%H:%M') }}）"
+                image: /config/www/door_package_last.jpg
+      default:
+        - action: notify.family_all
+          data:
+            title: 包裹已收走
+            message: "门口包裹已取走（{{ trigger.json.last_check or now().strftime('%H:%M') }}）"
+            data:
+              image: /local/door_package_last.jpg
+              tag: door_package
+        - action: shell_command.discord_notify
+          continue_on_error: true
+          data:
+            title: 包裹已收走
+            message: "门口包裹已取走（{{ trigger.json.last_check or now().strftime('%H:%M') }}）"
+            image: /config/www/door_package_last.jpg

@@ -1,0 +1,37 @@
+# Secrets — NEVER commit these
+.discord_token
+discord_token
+*.token
+ha_key
+ha_ssh_key
+*_key
+*.pem
+password.yaml
+passwords.yaml
+secrets.yaml
+.env
+
+# Runtime state & logs
+state.json
+state.json.tmp
+*.log
+.discord_notify.log
+
+# Baselines and captured images (may contain private home footage)
+baselines/
+*.jpg
+*.jpeg
+*.png
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Local overrides
+config.json
+!config.example.json
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp

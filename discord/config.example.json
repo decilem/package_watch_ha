@@ -1,0 +1,6 @@
+{
+  "channel_id": "YOUR_CHANNEL_ID_HERE",
+  "bot_token": "",
+  "token_file": "/config/.discord_token",
+  "log_file": "/config/.discord_notify.log"
+}
