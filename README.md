@@ -4,6 +4,8 @@
 
 一个纯家庭局域网方案：画面不出内网，判定跑在软路由上，通知走 HA。对实时性要求不高（允许几十秒延迟），换取稳定、低误报。
 
+> **新接手？** 先读 [`HANDOFF.md`](HANDOFF.md) —— 里面有真实部署拓扑、文件位置、凭据所在、连接与部署命令、GitHub 同步流程，读完即可继续工作，无需翻对话历史。
+
 ## 特点
 
 - **不依赖云端 AI**：用传统图像差分 + ROI 掩膜 + 形状过滤判断，无需 GPU、无需大模型、无隐私外传。
@@ -19,11 +21,11 @@
         │  RTSP，绑定在群晖 Surveillance Station
         ▼
 Home Assistant（树莓派）
-        │  每 10s camera.snapshot → /config/www/door_watch.jpg
+        │  每 30s camera.snapshot → /config/www/door_watch.jpg
         ▼
 软路由（iStoreOS，Docker 容器 doorwatch）
         │  SSH 读图 → 昼夜基准差分 → ROI/排除区 → 连通域形状过滤
-        │  防抖状态机 absent → present → absent + 收走历史确认
+        │  位置静止验证（到达）+ 历史窗口确认（收走）状态机
         ▼  webhook (doorwatch_parcel_event)
 Home Assistant
         ├─► notify.family_all      手机 App 推送（带图）
@@ -36,7 +38,8 @@ Home Assistant
 
 ```
 package_watch_ha/
-├── README.md                     本说明
+├── README.md                     本说明（项目介绍 + 部署 + 安全）
+├── HANDOFF.md                    ⭐ 交接文档（换 agent/接手必读：拓扑、文件位置、凭据、部署与同步命令）
 ├── CHANGELOG.md                  变更日志（语义化版本）
 ├── .gitignore                    排除凭据、状态、日志、图片、缓存
 ├── .gitattributes                统一 LF 换行
@@ -55,7 +58,7 @@ package_watch_ha/
 
 ### 1. 准备摄像头与抓帧
 1. 摄像头接入群晖 Surveillance Station，拿到 RTSP 流。
-2. 在 HA 里配置对应摄像头实体；`automations.yaml.example` 里用的是每 10 秒 `camera.snapshot` 写到 `/config/www/door_watch.jpg`。
+2. 在 HA 里配置对应摄像头实体；`automations.yaml.example` 里用的是每 30 秒 `camera.snapshot` 写到 `/config/www/door_watch.jpg`。
 3. 把示例自动化并入你的 `/config/automations.yaml`。
 
 ### 2. doorwatch 检测服务（软路由）

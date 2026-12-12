@@ -10,10 +10,20 @@
 
 ## [Unreleased]
 
-### Changed
-- `CHANGELOG.md` 增加 `Agent` / `Model` 开发信息字段，用于记录每次变更由哪个智能体、哪个模型完成。
+### Added
+- **HANDOFF.md 交接文档**：真实部署拓扑、文件位置（本地 + 远程）、凭据所在、连接与部署命令、
+  GitHub 同步流程、关键设计要点与已知边界，供换 agent 接手时无缝接续。
+- README 修正过时的抓帧频率描述（10s → 30s），目录结构与顶部新增 HANDOFF.md 引用。
 
-### Changed（包裹到达判定：位置静止验证，修复"人路过"误报）
+### 开发信息
+- Agent: WorkBuddy
+- Model: 腾讯混元 Hunyuan（Tencent Hunyuan Hy）
+
+## [1.1.0] - 2026-12-12
+
+到达判定改为「位置静止验证」，修复「人路过」误报；拍照频率 10s → 30s。
+
+### Changed
 - **拍照频率 10s → 30s**：HA 抓帧自动化 `seconds` 由 `/10` 改 `/30`；`config` 的 `grab_interval_s` 同步改 30。
 - **到达判定重写**：新增 `confirm_arrived(history, now)`，用"位置静止"取代"连续高分"——
   滑动窗口内需 ≥ `arrived_min_cand`（4）帧候选、候选块中心点漂移 ≤ `arrived_max_drift`（24px）、
