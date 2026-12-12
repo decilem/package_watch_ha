@@ -52,9 +52,10 @@ def new_state():
             "taken_at": None, "last_event": 0.0,
             "present_streak": 0, "absent_streak": 0,
             "history": [], "taken_reason": "",
-            # multi-parcel: running baseline of the parcel pile size (px area)
-            # while present; a sustained jump means "another parcel added".
-            "area_baseline": 0, "area_samples": []}
+            # multi-parcel: running baselines of the parcel pile size (px area)
+            # and blob count while present; a sustained jump in either means
+            # "another parcel added" (flat = area, stacked = blob count).
+            "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
 
 
 def load_state():
@@ -153,39 +154,58 @@ def confirm_arrived(history, now):
     return True, "still(drift=%.0fpx cand=%d span=%.0fs)" % (drift, len(cands), span)
 
 
-def confirm_more(area_samples, baseline, now):
+def confirm_more(area_samples, baseline, nb_baseline, now):
     """Detect 'another parcel added' while already present.
 
-    While present, we keep a rolling baseline of the parcel pile's changed
-    area (px). If the pile's area *sustainedly* grows by a significant ratio
-    and stays there, that means a new object was added — fire a second
-    'arrived' style event instead of silently swallowing it.
+    A new parcel may be laid flat (grows the pile's changed area) or stacked on
+    top / beside the existing pile (often changes the number of blobs rather
+    than the area). A single signal is not enough, so we OR two complementary
+    signals:
 
-    area_samples: list of (ts, total_area) collected while present.
+      1. area growth   — total changed area of the blobs grows by a ratio.
+      2. blob count    — the (max) number of blobs rises (a new object merges
+                         into the pile outline or forms a new connected blob).
+
+    Either signal, sustained across a recent window, fires a 'more' event.
+
+    area_samples: list of (ts, total_area, nblobs) collected while present.
     baseline:     current running area baseline (float), may be 0 on entry.
+    nb_baseline:  current running blob-count baseline (int), may be -1 to seed.
 
-    Returns (confirmed: bool, new_baseline: float, reason: str).
+    Returns (confirmed: bool, new_baseline: float, new_nb_baseline: int,
+             reason: str).
     """
     if not area_samples:
-        return False, baseline, "no_samples"
-    # Use a recent window of samples to gauge the current pile size.
+        return False, baseline, nb_baseline, "no_samples"
     win = float(CFG.get("more_window_s", 180))
-    recent = [(ts, a) for ts, a in area_samples if now - ts <= win]
+    recent = [(ts, a, nb) for ts, a, nb in area_samples if now - ts <= win]
     if len(recent) < int(CFG.get("more_min_samples", 4)):
-        return False, baseline, "few_samples=%d" % len(recent)
-    areas = [a for _, a in recent]
-    cur = float(max(areas))  # use peak of recent window (parcel edge noise)
-    if baseline <= 0:
-        # First time gauging — just seed the baseline, don't fire.
-        return False, cur, "seeded=%.0f" % cur
+        return False, baseline, nb_baseline, "few_samples=%d" % len(recent)
+    areas = [a for _, a, _ in recent]
+    nblobs = [nb for _, _, nb in recent]
+    cur = float(max(areas))  # peak of recent window (parcel edge noise)
+    cur_nb = int(max(nblobs))
+    if baseline <= 0 or nb_baseline < 0:
+        # First gauging — seed both baselines, never fire on entry.
+        return False, cur, cur_nb, "seeded"
     ratio = cur / max(baseline, 1.0)
     min_ratio = float(CFG.get("more_min_ratio", 1.6))
     min_abs = float(CFG.get("more_min_abs_area", 800))
-    if ratio < min_ratio or (cur - baseline) < min_abs:
-        # Not a big enough jump; gently nudge baseline toward current to track
-        # slow drift (lighting, partial occlusion).
-        return False, baseline * 0.9 + cur * 0.1, "ratio=%.2f" % ratio
-    return True, cur, "grew(%.2fx +%dpx)" % (ratio, cur - baseline)
+    grew_area = ratio >= min_ratio and (cur - baseline) >= min_abs
+    gain = int(CFG.get("more_min_blob_gain", 1))
+    grew_nb = cur_nb >= nb_baseline + gain
+    if not grew_area and not grew_nb:
+        # Gently nudge both baselines toward current to track slow drift.
+        return (False, baseline * 0.9 + cur * 0.1, max(nb_baseline, cur_nb),
+                "ratio=%.2f nb=%d" % (ratio, cur_nb))
+    new_nb = max(nb_baseline, cur_nb)
+    if grew_area and grew_nb:
+        why = "grew(%.2fx +%dpx, nb %d->%d)" % (ratio, cur - baseline, nb_baseline, cur_nb)
+    elif grew_area:
+        why = "area(%.2fx +%dpx)" % (ratio, cur - baseline)
+    else:
+        why = "blobs(%d->%d)" % (nb_baseline, cur_nb)
+    return True, cur, new_nb, why
 
 
 def build_masks():
@@ -349,7 +369,7 @@ def analyze(img, baselines, mask, weight):
                 "candidate": False, "score": 0.0, "blobs": 0, "debug": None,
                 "cur_n": cur, "base": cur, "diff": np.zeros((H, W), np.uint8),
                 "changed": np.zeros((H, W), bool), "centroid": None,
-                "total_area": 0}
+                "total_area": 0, "blob_centroids": []}
 
     m = mask > 0
     sharp = float(cv2.Laplacian(np.clip(cur, 0, 255).astype(np.uint8), cv2.CV_64F).var())
@@ -422,7 +442,8 @@ def analyze(img, baselines, mask, weight):
     return {"mode": mode, "sat": sat, "quality": quality, "candidate": candidate,
             "score": round(score, 3), "blobs": len(blobs), "debug": dbg,
             "cur_n": cur_n, "base": base, "diff": diff, "changed": changed,
-            "centroid": centroid, "total_area": total_area}
+            "centroid": centroid, "total_area": total_area,
+            "blob_centroids": [(b[6], b[7]) for b in blobs]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -542,23 +563,28 @@ def main():
                         STATE["last_event"] = now
                         STATE["history"] = []  # start collecting taken-evidence fresh
                         STATE["taken_reason"] = ""
-                        # Reset the multi-parcel area baseline so a second parcel
-                        # is measured against the pile size at this arrival.
+                        # Reset the multi-parcel baselines so a second parcel is
+                        # measured against the pile state at this arrival.
                         STATE["area_baseline"] = 0
                         STATE["area_samples"] = []
+                        STATE["nb_baseline"] = -1
                         event = "arrived"
                         log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
                 elif STATE["state"] == "present" and cool:
-                    # Multi-parcel: track pile size and fire if it grows a lot.
-                    STATE["area_samples"].append((now, r.get("total_area", 0)))
+                    # Multi-parcel: track pile size AND blob count; fire if
+                    # either grows a lot (flat = area, stacked = blob count).
+                    STATE["area_samples"].append(
+                        (now, r.get("total_area", 0), r.get("blobs", 0)))
                     max_as = int(CFG.get("more_max_samples", 60))
                     if len(STATE["area_samples"]) > max_as:
                         del STATE["area_samples"][:-max_as]
-                    more, new_base, mreason = confirm_more(
-                        STATE["area_samples"], STATE["area_baseline"], now)
+                    more, new_base, new_nb, mreason = confirm_more(
+                        STATE["area_samples"], STATE["area_baseline"],
+                        STATE["nb_baseline"], now)
                     STATE["area_baseline"] = new_base
+                    STATE["nb_baseline"] = new_nb
                     if more:
-                        # A new parcel appeared on top of the existing pile.
+                        # A new parcel appeared on top of / beside the pile.
                         STATE["event_seq"] += 1
                         STATE["last_event"] = now
                         STATE["arrived_at"] = now_str()
@@ -578,6 +604,7 @@ def main():
                         STATE["history"] = []
                         STATE["area_baseline"] = 0
                         STATE["area_samples"] = []
+                        STATE["nb_baseline"] = -1
                         event = "taken"
                         log.info("EVENT taken (seq=%d) %s", STATE["event_seq"], reason)
 

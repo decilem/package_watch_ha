@@ -44,6 +44,7 @@
   "more_min_samples": 4,
   "more_min_ratio": 1.6,
   "more_min_abs_area": 800,
+  "more_min_blob_gain": 1,
   "more_max_samples": 60,
   "taken_lookback_s": 300,
   "taken_min_usable": 5,
