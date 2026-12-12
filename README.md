@@ -10,7 +10,7 @@
 
 - **不依赖云端 AI**：用传统图像差分 + ROI 掩膜 + 形状过滤判断，无需 GPU、无需大模型、无隐私外传。
 - **昼夜双基准**：白天/夜视各维护一套背景基准，灯亮灯灭（motion sensor 触发）自动切换，不会因切夜视误报「包裹已收走」。
-- **收走判定审慎**：基于最近 N 帧历史窗口 + 白天亮灯证据确认，包裹确实消失才提示，避免瞬时光影变化误判。
+- **收走判定审慎**：昼夜均可确认。默认要求连续 5 帧空置且跨度至少 120 秒。画面失效、切换模式或抓帧间隔超过正常周期的 1.6 倍会中断计时。
 - **双渠道推送**：HA 手机 App（含图）+ Discord bot（带图 embed），两路并行、互不影响。
 - **全内网流转**：抓帧 → 判定 → 推送都在局域网完成，只有最终通知经 Discord API 出网。
 
@@ -99,8 +99,11 @@ embed 颜色：到达=绿 `0x2ECC71`，收走=蓝 `0x3498DB`，默认=橙 `0xE67
 | `mode_freeze_s` | 昼夜模式切换后的冻结时长 |
 | `arrived_lookback_s` / `arrived_min_cand` / `arrived_max_drift` / `arrived_min_span_s` | 到达判定的历史窗口、最少候选帧数、中心点最大漂移（px）、最小时间跨度 —— 用"位置静止"验证物体是真包裹而非路过的人 |
 | `more_window_s` / `more_min_samples` / `more_min_ratio` / `more_min_abs_area` / `more_min_blob_gain` / `more_max_samples` | 多包裹判定：面积跟踪窗口、最少样本数、面积增大比例阈值、绝对增量阈值（px）、块数增益阈值、样本缓冲上限 —— 面积与块数两信号互补，覆盖平摊与叠放两种新增包裹 |
-| `taken_lookback_s` / `taken_min_usable` / `taken_min_span_s` / `taken_day_proof` | 收走判定的历史窗口、可用帧数、跨度、白天证据要求 |
-| `transient_score_guard` / `history_max_frames` | 瞬态高分过滤 / 历史缓冲上限 |
+| `taken_lookback_s` / `taken_min_usable` / `taken_min_span_s` / `taken_day_proof` | 收走判定的历史窗口、连续空帧数、跨度、彩色帧数（升级时设为 0，允许纯夜视） |
+| `night_hold_score` | 夜视下仍有有效变化块且得分 ≥ 1.0 时暂停收走判定 |
+| `exclude_polygons` | 归一化顶点坐标，示例遮住左侧门框，其他机位需按现场调整 |
+| `more_min_samples` / `more_min_span_s` | 新增包裹至少 4 帧、90 秒。块数一致、面积最大值不超过最小值的 1.35 倍、最大块中心稳定 |
+| `history_max_frames` | 历史缓冲上限 |
 
 ## 版本管理与变更约定
 

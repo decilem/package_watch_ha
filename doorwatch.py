@@ -73,46 +73,34 @@ def load_state():
 
 
 def confirm_taken(history, now):
-    """Evidence-based 'parcel taken' confirmation.
-
-    A single low score is not enough: motion-sensor lighting can flip the
-    camera to night-vision and briefly drop the score, which used to trigger
-    a false 'taken'. Require a sustained, cross-checked absence inside the
-    recent history window:
-
-      1. no 'candidate=True' (parcel seen) frames in the whole window;
-      2. at least N usable 'day' frames that all judged empty -- the sensor
-         light only turns on when a person approaches, so whoever removed a
-         parcel must have triggered a lit (colour) frame;
-      3. the usable evidence spans a minimum time (not an instant);
-      4. no day/night switch too recently (ISP still settling).
-
-    Returns (confirmed: bool, reason: str).
-    """
-    lookback = float(CFG.get("taken_lookback_s", 300))
-    recent = [h for h in history if now - h["ts"] <= lookback]
-    usable = [h for h in recent if h["usable"]]
-    if len(usable) < int(CFG.get("taken_min_usable", 5)):
-        return False, "few_usable=%d" % len(usable)
-    # A motion-sensor light flipping on produces a 1-2 frame score spike
-    # (38-60) that is NOT a real parcel. Ignore those transient cand frames so
-    # frequent passers-by can't indefinitely postpone a genuine 'taken'.
-    guard = float(CFG.get("transient_score_guard", 15))
-    real_sightings = [h for h in usable
-                      if h["cand"] and h.get("score", 0.0) < guard]
-    if real_sightings:
-        return False, "candidate_in_window"
-    span = usable[-1]["ts"] - usable[0]["ts"]
-    if span < float(CFG.get("taken_min_span_s", 120)):
-        return False, "short_span=%.0fs" % span
-    switches = [h["ts"] for h in recent if h["switch"]]
-    last_sw = max(switches) if switches else 0.0
-    if now - last_sw < float(CFG.get("taken_after_switch_s", 60)):
-        return False, "recent_switch=%.0fs" % (now - last_sw)
-    day = [h for h in usable if h["mode"] == "day"]
-    if len(day) < int(CFG.get("taken_day_proof", 2)):
-        return False, "no_day_proof=%d" % len(day)
-    return True, "confirmed(day=%d span=%.0fs)" % (len(day), span)
+    """Only the uninterrupted empty tail counts, including in infrared."""
+    empty = []
+    gap = float(CFG["grab_interval_s"]) * 1.6
+    prev = now
+    for h in reversed(history):
+        if now - h["ts"] > CFG.get("taken_lookback_s", 300):
+            break
+        if not h["usable"] or h["switch"] or h["cand"]:
+            break
+        # A dim parcel can drop below the arrival threshold after lights go out.
+        if (h["mode"] == "night" and h.get("blobs", 0)
+                and h["score"] >= CFG.get("night_hold_score", 1.0)):
+            break
+        if not 0 <= prev - h["ts"] <= gap or h["mode"] != history[-1]["mode"]:
+            break
+        empty.append(h)
+        prev = h["ts"]
+    if len(empty) < CFG.get("taken_min_usable", 5):
+        return False, "empty_frames=%d" % len(empty)
+    span = empty[0]["ts"] - empty[-1]["ts"]
+    if span < CFG.get("taken_min_span_s", 120):
+        return False, "empty_span=%.0fs" % span
+    if any(h["switch"] and now - h["ts"] < CFG.get("taken_after_switch_s", 60)
+           for h in reversed(history)):
+        return False, "recent_switch"
+    if sum(h["mode"] == "day" for h in empty) < CFG.get("taken_day_proof", 0):
+        return False, "no_day_proof"
+    return True, "confirmed(%s span=%.0fs)" % (empty[0]["mode"], span)
 
 
 def save_state(st):
@@ -138,7 +126,7 @@ def confirm_arrived(history, now):
     """
     lookback = float(CFG.get("arrived_lookback_s", 180))
     recent = [h for h in history if now - h["ts"] <= lookback]
-    cands = [h for h in recent if h["cand"] and h.get("centroid")]
+    cands = [h for h in recent if h["usable"] and h["cand"] and h.get("centroid")]
     if len(cands) < int(CFG.get("arrived_min_cand", 4)):
         return False, "few_cand=%d" % len(cands)
     pts = [h["centroid"] for h in cands]
@@ -155,36 +143,32 @@ def confirm_arrived(history, now):
 
 
 def confirm_more(area_samples, baseline, nb_baseline, now):
-    """Detect 'another parcel added' while already present.
+    """Require a stable pile across the latest contiguous sample window."""
+    def wait(reason):
+        return False, baseline, nb_baseline, reason
 
-    A new parcel may be laid flat (grows the pile's changed area) or stacked on
-    top / beside the existing pile (often changes the number of blobs rather
-    than the area). A single signal is not enough, so we OR two complementary
-    signals:
-
-      1. area growth   — total changed area of the blobs grows by a ratio.
-      2. blob count    — the (max) number of blobs rises (a new object merges
-                         into the pile outline or forms a new connected blob).
-
-    Either signal, sustained across a recent window, fires a 'more' event.
-
-    area_samples: list of (ts, total_area, nblobs) collected while present.
-    baseline:     current running area baseline (float), may be 0 on entry.
-    nb_baseline:  current running blob-count baseline (int), may be -1 to seed.
-
-    Returns (confirmed: bool, new_baseline: float, new_nb_baseline: int,
-             reason: str).
-    """
-    if not area_samples:
-        return False, baseline, nb_baseline, "no_samples"
-    win = float(CFG.get("more_window_s", 180))
-    recent = [(ts, a, nb) for ts, a, nb in area_samples if now - ts <= win]
-    if len(recent) < int(CFG.get("more_min_samples", 4)):
-        return False, baseline, nb_baseline, "few_samples=%d" % len(recent)
-    areas = [a for _, a, _ in recent]
-    nblobs = [nb for _, _, nb in recent]
-    cur = float(max(areas))  # peak of recent window (parcel edge noise)
-    cur_nb = int(max(nblobs))
+    recent = []
+    prev = now
+    for sample in reversed(area_samples):
+        ts = sample[0]
+        if now - ts > CFG.get("more_window_s", 180) or prev - ts > CFG["grab_interval_s"] * 1.6:
+            break
+        recent.append(sample)
+        prev = ts
+        if (len(recent) >= CFG.get("more_min_samples", 4)
+                and recent[0][0] - ts >= CFG.get("more_min_span_s", 90)):
+            break
+    if (len(recent) < CFG.get("more_min_samples", 4)
+            or recent[0][0] - recent[-1][0] < CFG.get("more_min_span_s", 90)):
+        return wait("short_window")
+    _, areas, counts, centers = zip(*recent)
+    if max(areas) > 1.35 * min(areas) or len(set(counts)) != 1:
+        return wait("unstable_shape")
+    for axis in zip(*centers):
+        if max(axis) - min(axis) > CFG.get("arrived_max_drift", 24):
+            return wait("moving")
+    cur = float(min(areas))
+    cur_nb = counts[0]
     if baseline <= 0 or nb_baseline < 0:
         # First gauging — seed both baselines, never fire on entry.
         return False, cur, cur_nb, "seeded"
@@ -216,6 +200,9 @@ def build_masks():
     for x1, y1, x2, y2 in CFG["exclude_rects"]:
         cv2.rectangle(excl, (int(x1 * W), int(y1 * H)),
                       (int(x2 * W), int(y2 * H)), 255, -1)
+    for polygon in CFG.get("exclude_polygons", []):
+        pts = np.array([[int(x * W), int(y * H)] for x, y in polygon], np.int32)
+        cv2.fillPoly(excl, [pts], 255)
     mask = cv2.bitwise_and(roi, cv2.bitwise_not(excl))
     weight = np.full((H, W), float(CFG["weight_other"]), np.float32)
     for z in CFG["weight_zones"]:
@@ -464,7 +451,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st)
+            body = dict(st, version="1.2.2")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -484,6 +471,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 STATE = load_state()
+# Discard pre-restart evidence, including samples from older mask versions.
+STATE.update(history=[], area_samples=[], area_baseline=0, nb_baseline=-1,
+             present_streak=0, absent_streak=0, taken_reason="")
 MASK, WEIGHT = build_masks()
 BASELINES = {"day": load_baseline("day"), "night": load_baseline("night")}
 
@@ -534,7 +524,7 @@ def main():
             # 'switch' marks the exact frame a day/night transition happened.
             h = STATE["history"]
             h.append({"ts": now, "mode": mode, "cand": bool(r["candidate"]),
-                      "score": r["score"], "usable": usable,
+                      "score": r["score"], "blobs": r["blobs"], "usable": usable,
                       "centroid": r.get("centroid"),
                       "switch": (mode != last_mode_before if last_mode_before is not None
                                  else False)})
@@ -542,6 +532,10 @@ def main():
             if len(h) > max_h:
                 del h[:-max_h]
 
+            if not usable:
+                STATE["area_samples"].clear()
+            if last_mode_before is not None and mode != last_mode_before:
+                STATE.update(area_baseline=0, nb_baseline=-1)
             if usable:
                 if r["candidate"]:
                     STATE["present_streak"] += 1
@@ -551,7 +545,7 @@ def main():
                     STATE["present_streak"] = 0
 
                 cool = now - float(STATE["last_event"]) >= float(CFG["event_min_interval_s"])
-                if STATE["state"] == "absent" and cool:
+                if STATE["state"] == "absent" and cool and r["candidate"]:
                     # Stillness-based arrived: a parcel must stay put across a
                     # window of frames, not just score high once (person walking
                     # past would otherwise false-trigger).
@@ -570,20 +564,21 @@ def main():
                         STATE["nb_baseline"] = -1
                         event = "arrived"
                         log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
-                elif STATE["state"] == "present" and cool:
-                    # Multi-parcel: track pile size AND blob count; fire if
-                    # either grows a lot (flat = area, stacked = blob count).
-                    STATE["area_samples"].append(
-                        (now, r.get("total_area", 0), r.get("blobs", 0)))
-                    max_as = int(CFG.get("more_max_samples", 60))
-                    if len(STATE["area_samples"]) > max_as:
-                        del STATE["area_samples"][:-max_as]
-                    more, new_base, new_nb, mreason = confirm_more(
-                        STATE["area_samples"], STATE["area_baseline"],
-                        STATE["nb_baseline"], now)
-                    STATE["area_baseline"] = new_base
-                    STATE["nb_baseline"] = new_nb
-                    if more:
+                elif STATE["state"] == "present":
+                    samples = STATE["area_samples"]
+                    more = False
+                    if not r["candidate"] or not r["centroid"]:
+                        samples.clear()
+                    else:
+                        samples.append((now, r["total_area"], r["blobs"], r["centroid"]))
+                        del samples[:-int(CFG.get("more_max_samples", 60))]
+                        more, area, count, mreason = confirm_more(
+                            samples, STATE["area_baseline"], STATE["nb_baseline"], now)
+                        if cool or not more:
+                            STATE["area_baseline"] = area
+                            STATE["nb_baseline"] = count
+                    if more and cool:
+                        samples.clear()
                         # A new parcel appeared on top of / beside the pile.
                         STATE["event_seq"] += 1
                         STATE["last_event"] = now
@@ -591,9 +586,6 @@ def main():
                         event = "arrived"
                         log.info("EVENT arrived(more) (seq=%d) %s",
                                  STATE["event_seq"], mreason)
-                    # Evidence-based taken: never trust a lone low night-vision
-                    # score. Require a sustained absence cross-checked by lit
-                    # (day) frames in the recent history window.
                     confirmed, reason = confirm_taken(STATE["history"], now)
                     STATE["taken_reason"] = reason
                     if confirmed:

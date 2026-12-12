@@ -12,6 +12,7 @@
     [0.68, 0.10], [0.78, 0.25], [0.79, 0.50], [0.78, 0.72],
     [0.65, 0.88], [0.45, 0.93], [0.28, 0.88], [0.18, 0.78], [0.12, 0.60]
   ],
+  "exclude_polygons": [[[0.10, 0.45], [0.155, 0.45], [0.222, 0.79], [0.17, 0.79], [0.10, 0.57]]],
   "exclude_rects": [
     [0.075, 0.015, 0.560, 0.125],
     [0.205, 0.720, 0.335, 1.000],
@@ -41,6 +42,7 @@
   "arrived_max_drift": 24.0,
   "arrived_min_span_s": 90,
   "more_window_s": 180,
+  "more_min_span_s": 90,
   "more_min_samples": 4,
   "more_min_ratio": 1.6,
   "more_min_abs_area": 800,
@@ -50,8 +52,8 @@
   "taken_min_usable": 5,
   "taken_min_span_s": 120,
   "taken_after_switch_s": 60,
-  "taken_day_proof": 2,
-  "transient_score_guard": 15,
+  "taken_day_proof": 0,
+  "night_hold_score": 1.0,
   "history_max_frames": 240,
   "baseline_alpha": 0.02,
   "baseline_save_every_s": 600,

@@ -1,7 +1,7 @@
 # HANDOFF.md — 交接文档（给下一个接手的 Agent 看）
 
 > 目的：无论谁（人或 AI）接手本项目，读完本文档 + README + CHANGELOG 即可**不翻对话历史**继续工作。
-> 当前维护基线：**v1.1.0**（到达判定=位置静止验证 + 30s 拍照频率）。
+> 当前维护基线：**v1.2.2**（30 秒采样，支持纯夜视收走判定）。
 
 ---
 
@@ -94,7 +94,7 @@ echo "$PW" | plink -ssh -batch -pw "$(cat)" root@10.0.0.1 '<cmd>'
   - **面积增长**：`total_area` 峰值 ratio ≥1.6 且 +≥800px（平摊新包裹）；
   - **块数增长**：`blobs` 数量上升 ≥`more_min_blob_gain`（默认 1，叠放/靠放导致轮廓重排或新连通块）。
   参数：`more_*`；state 字段 `area_baseline` / `nb_baseline` / `area_samples`（样本为 `(ts, total_area, nblobs)`）。
-- **收走判定** `confirm_taken(history, now)`：历史窗口 + 白天亮灯证据 + 近 60s 无昼夜切换。参数：`taken_*`。根因是 motion sensor 灯灭切夜视会让 score 从 2.5 掉到 1.4 跨阈值。
+- **收走判定** `confirm_taken(history, now)`：连续空置至少 120 秒，taken_day_proof=0，夜视有变化块且得分达到 night_hold_score 时中断。参数：`taken_*`。根因是 motion sensor 灯灭切夜视会让 score 从 2.5 掉到 1.4 跨阈值。
 - **昼夜切换**：`sat_threshold=12` 判 day/night，切换后 `mode_freeze_s=150` 冻结。
 - **状态机**：`absent ↔ present`，`event_min_interval_s=240` 冷却防重复推送。
 - **抓帧频率**：30s（HA 自动化 `seconds: "/30"` 与 `grab_interval_s` 需同步，否则判定节奏错乱）。
