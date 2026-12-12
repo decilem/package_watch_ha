@@ -5,9 +5,13 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本 Semantic Versioning](https://semver.org/lang/zh-CN/spec/v2.0.0.html)。
 
+每个版本记录末尾附「开发信息」：`Agent`（执行开发的智能体）与 `Model`（所用大模型，
+按会话实际情况记录，大致即可）。新增/调整此元数据约定时同步更新 README 的版本管理章节。
+
 ## [Unreleased]
 
-_（ upcoming 改动先记在这里，发布时归入具体版本。）_
+### Changed
+- `CHANGELOG.md` 增加 `Agent` / `Model` 开发信息字段，用于记录每次变更由哪个智能体、哪个模型完成。
 
 ## [1.0.0] - 2026-12-12
 
@@ -28,3 +32,7 @@ _（ upcoming 改动先记在这里，发布时归入具体版本。）_
 - **README.md**：项目介绍、架构图、目录说明、部署步骤、安全须知与配置字段表。
 - **Vibe Coding 声明**：说明本项目的 AI 辅助开发方式（见 README 对应章节）。
 - **.gitignore / .gitattributes**：排除凭据、状态、日志、抓帧图片与缓存，统一 LF 换行。
+
+### 开发信息
+- Agent: WorkBuddy
+- Model: 腾讯混元 Hunyuan（Tencent Hunyuan Hy）
