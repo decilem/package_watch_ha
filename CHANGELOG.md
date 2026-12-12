@@ -11,6 +11,22 @@
 ## [Unreleased]
 
 ### Added
+- **多包裹支持**：`present` 状态下跟踪包裹堆的变化面积（`total_area`），新增 `confirm_more()`
+  检测"包裹堆面积显著增大"——新包裹加到已有包裹旁时也能再推一条 `arrived` 提醒，
+  不再因为状态已是 `present` 而漏报。新增配置键 `more_window_s` / `more_min_samples` /
+  `more_min_ratio` / `more_min_abs_area` / `more_max_samples`。
+- `analyze()` 返回 `total_area`（变化块总面积，包裹规模度量）；`state.json` 新增
+  `area_baseline` / `area_samples` 字段（`/state` 端点隐藏 area_samples）。
+
+### 开发信息
+- Agent: WorkBuddy
+- Model: 腾讯混元 Hunyuan（Tencent Hunyuan Hy）
+
+## [1.1.1] - 2026-12-12
+
+新增交接文档，保证换 agent 可无缝接续。
+
+### Added
 - **HANDOFF.md 交接文档**：真实部署拓扑、文件位置（本地 + 远程）、凭据所在、连接与部署命令、
   GitHub 同步流程、关键设计要点与已知边界，供换 agent 接手时无缝接续。
 - README 修正过时的抓帧频率描述（10s → 30s），目录结构与顶部新增 HANDOFF.md 引用。

@@ -90,6 +90,7 @@ echo "$PW" | plink -ssh -batch -pw "$(cat)" root@10.0.0.1 '<cmd>'
 ## 7. 关键设计要点（改代码前先理解）
 
 - **到达判定** `confirm_arrived(history, now)`：位置静止验证。窗口内 ≥4 帧候选 + 中心漂移 ≤24px + 跨度 ≥90s。参数：`arrived_*`。
+- **多包裹判定** `confirm_more(area_samples, baseline, now)`：present 状态下跟踪包裹堆变化面积 `total_area`，面积显著增大（ratio ≥1.6 且 +≥800px）时再推 `arrived`。参数：`more_*`；state 字段 `area_baseline` / `area_samples`。
 - **收走判定** `confirm_taken(history, now)`：历史窗口 + 白天亮灯证据 + 近 60s 无昼夜切换。参数：`taken_*`。根因是 motion sensor 灯灭切夜视会让 score 从 2.5 掉到 1.4 跨阈值。
 - **昼夜切换**：`sat_threshold=12` 判 day/night，切换后 `mode_freeze_s=150` 冻结。
 - **状态机**：`absent ↔ present`，`event_min_interval_s=240` 冷却防重复推送。
@@ -100,4 +101,5 @@ echo "$PW" | plink -ssh -batch -pw "$(cat)" root@10.0.0.1 '<cmd>'
 - **纯差分不区分"包裹"与"其他新出现的静止物体"**（如新放的卷筒纸也算）。若要语义识别需上 VLM（软路由 NVMe 466G 已够装 Ollama，此前因 overlay 只有 2G 搁置）。
 - 门口常年物（扫把等）靠 `exclude_rects` 排除；新增常年物需手动加排除区。
 - 收走判定依赖"拿包裹的人触发 motion sensor 灯亮"，若未触发灯，收走会延迟到下次灯亮。
-- 目前参数基于观察，若偶发误报/漏报可调 `arrived_max_drift` / `arrived_min_cand` / `candidate_score`。
+- 多包裹：`confirm_more` 靠"面积显著增大"判断，若两个包裹紧挨着合并成一个连通域，面积变化可能不够明显；参数 `more_min_ratio` / `more_min_abs_area` 可调。
+- 目前参数基于观察，若偶发误报/漏报可调 `arrived_max_drift` / `arrived_min_cand` / `candidate_score` / `more_*`。
