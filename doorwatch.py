@@ -72,6 +72,13 @@ def load_state():
     return new_state()
 
 
+def can_count_empty(usable, quality, r):
+    # Only unequivocal background matches may accrue during the switch freeze.
+    # The main loop still gates notifications and baseline updates on usable.
+    return usable or (quality == "ok" and not r["candidate"] and not r["blobs"]
+                      and r["score"] < CFG["candidate_score"] * 0.3)
+
+
 def confirm_taken(history, now):
     """Only the uninterrupted empty tail counts, including in infrared."""
     empty = []
@@ -80,7 +87,7 @@ def confirm_taken(history, now):
     for h in reversed(history):
         if now - h["ts"] > CFG.get("taken_lookback_s", 300):
             break
-        if not h["usable"] or h["switch"] or h["cand"]:
+        if not h.get("empty_usable", h["usable"]) or h["switch"] or h["cand"]:
             break
         # A dim parcel can drop below the arrival threshold after lights go out.
         if (h["mode"] == "night" and h.get("blobs", 0)
@@ -472,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.4")
+            body = dict(st, version="1.2.5")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -569,6 +576,7 @@ def main():
             h = STATE["history"]
             h.append({"ts": now, "mode": mode, "cand": bool(r["candidate"]),
                       "score": r["score"], "blobs": r["blobs"], "usable": usable,
+                      "empty_usable": can_count_empty(usable, quality, r),
                       "centroid": r.get("centroid"),
                       "switch": (mode != last_mode_before if last_mode_before is not None
                                  else False)})

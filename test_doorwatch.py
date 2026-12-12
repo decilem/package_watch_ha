@@ -15,7 +15,7 @@ end = next(i for i, node in enumerate(transition.body)
            and node.targets[0].id == "b")
 transition = compile(ast.Module(transition.body[:end], type_ignores=[]), "doorwatch.py", "exec")
 tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile"))]
+             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty"))]
 exec(compile(tree, "doorwatch.py", "exec"))
 
 
@@ -107,3 +107,18 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(events, [(3, "arrived")])
         self.assertEqual(state["event_seq"], 12)
         self.assertEqual(state["pile_by_mode"]["night"][1], 2)
+
+    def test_empty_during_switch_freeze(self):
+        h = []
+        for t in range(0, 151, 30):
+            r = dict(candidate=False, score=0.05, blobs=0)
+            quality = "mode_switch" if t == 0 else "ok"
+            h.append(dict(ts=t, usable=t >= 150, switch=t == 0, mode="night",
+                          empty_usable=can_count_empty(t >= 150, quality, r), cand=False))
+        self.assertFalse(confirm_taken(h[:-1], 120)[0])
+        self.assertTrue(confirm_taken(h, 150)[0])
+        for quality, changes in (("stale_snapshot", {}), ("blurry", {}),
+                                 ("ok", {"blobs": 1}), ("ok", {"score": 1.1}),
+                                 ("ok", {"candidate": True})):
+            h[3]["empty_usable"] = can_count_empty(False, quality, dict(r, **changes))
+            self.assertFalse(confirm_taken(h, 150)[0])
