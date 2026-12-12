@@ -15,7 +15,7 @@ end = next(i for i, node in enumerate(transition.body)
            and node.targets[0].id == "b")
 transition = compile(ast.Module(transition.body[:end], type_ignores=[]), "doorwatch.py", "exec")
 tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state"))]
+             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile"))]
 exec(compile(tree, "doorwatch.py", "exec"))
 
 
@@ -75,10 +75,35 @@ class WatchTests(unittest.TestCase):
                 h.append(dict(ts=now, cand=visible, centroid=center, usable=True,
                               mode="night", switch=False))
                 r = dict(candidate=visible, centroid=center, blobs=int(visible), total_area=833)
-                env = dict(globals(), STATE=state, event="", r=r, h=h, now=now,
+                env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h, now=now,
                            now_str=lambda: str(now), log=logging.getLogger())
                 exec(transition, env)
                 if env["event"]:
                     events.append(env["event"])
             self.assertEqual(events, [] if legacy else ["arrived", "taken"])
             self.assertEqual(state["state"], "absent")
+
+    def test_light_cycle(self):
+        import logging
+        state = new_state()
+        state.update(state="present", presence_verified=True, event_seq=11,
+                     pile_by_mode={"night": [833, 1]})
+        select_pile(state, "day")
+        self.assertEqual(state["nb_baseline"], -1)
+        state = json.loads(json.dumps(state))
+        select_pile(state, "night")
+        self.assertEqual(state["nb_baseline"], 1)
+        events = []
+        for i in range(16):
+            now = 1000 + i*30
+            r = dict(candidate=True, centroid=(142,113), blobs=2, total_area=1540)
+            h = state["history"]
+            h.append(dict(ts=now, cand=True, usable=True, switch=False, mode="night"))
+            env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
+                       now=now, now_str=lambda: str(now), log=logging.getLogger())
+            exec(transition, env)
+            if env["event"]:
+                events.append((i, env["event"]))
+        self.assertEqual(events, [(3, "arrived")])
+        self.assertEqual(state["event_seq"], 12)
+        self.assertEqual(state["pile_by_mode"]["night"][1], 2)

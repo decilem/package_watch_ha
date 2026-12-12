@@ -55,7 +55,7 @@ def new_state():
             # multi-parcel: running baselines of the parcel pile size (px area)
             # and blob count while present; a sustained jump in either means
             # "another parcel added" (flat = area, stacked = blob count).
-            "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
+            "pile_by_mode": {}, "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
 
 
 def load_state():
@@ -472,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.3")
+            body = dict(st, version="1.2.4")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -499,11 +499,34 @@ MASK, WEIGHT = build_masks()
 BASELINES = {"day": load_baseline("day"), "night": load_baseline("night")}
 
 
+def recover_pile():
+    """Upgrade from versions without persistent per-mode measurements."""
+    if STATE["state"] != "present" or not STATE["presence_verified"] or STATE["pile_by_mode"]:
+        return
+    try:
+        data, stamp = uploader.get_with_mtime("door_package_last.jpg")
+        if abs(stamp - STATE["last_event"]) > 30 or any(b is None for b in BASELINES.values()):
+            return
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        r = analyze(image, BASELINES, MASK, WEIGHT)
+        if r["quality"] == "ok" and r["candidate"]:
+            STATE["pile_by_mode"][r["mode"]] = [r["total_area"], r["blobs"]]
+            log.info("Recovered pile from event %s: %s", STATE["event_seq"], STATE["pile_by_mode"])
+    except Exception as exc:
+        log.warning("Could not recover pile: %s", exc)
+
+
+def select_pile(st, mode):
+    st["area_baseline"], st["nb_baseline"] = st["pile_by_mode"].get(mode, (0, -1))
+    st["area_samples"].clear()
+
+
 def main():
     global STATE
     if not uploader.key_path.exists():
         log.error("HA SSH key missing, aborting")
         return
+    recover_pile()
     interval = float(CFG["grab_interval_s"])
     last_mode = None
     freeze_until = 0.0
@@ -555,8 +578,8 @@ def main():
 
             if not usable:
                 STATE["area_samples"].clear()
-            if last_mode_before is not None and mode != last_mode_before:
-                STATE.update(area_baseline=0, nb_baseline=-1)
+            if mode != last_mode_before:
+                select_pile(STATE, mode)
             if usable:
                 if r["candidate"]:
                     STATE["present_streak"] += 1
@@ -579,11 +602,8 @@ def main():
                         STATE["last_event"] = now
                         STATE["history"] = []  # start collecting taken-evidence fresh
                         STATE["taken_reason"] = ""
-                        # Reset the multi-parcel baselines so a second parcel is
-                        # measured against the pile state at this arrival.
-                        STATE["area_baseline"] = 0
-                        STATE["area_samples"] = []
-                        STATE["nb_baseline"] = -1
+                        STATE["pile_by_mode"] = {mode: [r["total_area"], r["blobs"]]}
+                        select_pile(STATE, mode)
                         event = "arrived"
                         log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
                 elif STATE["state"] == "present":
@@ -601,8 +621,12 @@ def main():
                         if cool or not more:
                             STATE["area_baseline"] = area
                             STATE["nb_baseline"] = count
+                            if area > 0:
+                                STATE["pile_by_mode"][mode] = [area, count]
                     if more and cool and STATE["presence_verified"]:
                         samples.clear()
+                        # Other modes still describe the old pile.
+                        STATE["pile_by_mode"] = {mode: [area, count]}
                         # A new parcel appeared on top of / beside the pile.
                         STATE["event_seq"] += 1
                         STATE["last_event"] = now
@@ -622,6 +646,7 @@ def main():
                             log.info("EVENT taken (seq=%d) %s", STATE["event_seq"], reason)
                         else:
                             log.info("Cleared unverified legacy presence without notification")
+                        STATE["pile_by_mode"].clear()
                         STATE["presence_verified"] = False
                         STATE["history"] = []
                         STATE["area_baseline"] = 0
