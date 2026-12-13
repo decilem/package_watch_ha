@@ -55,7 +55,7 @@ def new_state():
             # multi-parcel: running baselines of the parcel pile size (px area)
             # and blob count while present; a sustained jump in either means
             # "another parcel added" (flat = area, stacked = blob count).
-            "pile_by_mode": {}, "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
+            "score_by_mode": {}, "pile_by_mode": {}, "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
 
 
 def load_state():
@@ -158,7 +158,7 @@ def confirm_arrived(history, now):
     return True, "still(drift=%.0fpx cand=%d span=%.0fs)" % (drift, len(cands), span)
 
 
-def confirm_more(area_samples, baseline, nb_baseline, now):
+def confirm_more(area_samples, baseline, nb_baseline, now, base_score=None):
     """Require a stable pile across the latest contiguous sample window."""
     def wait(reason):
         return False, baseline, nb_baseline, reason
@@ -177,7 +177,7 @@ def confirm_more(area_samples, baseline, nb_baseline, now):
     if (len(recent) < CFG.get("more_min_samples", 4)
             or recent[0][0] - recent[-1][0] < CFG.get("more_min_span_s", 90)):
         return wait("short_window")
-    _, areas, counts, centers = zip(*recent)
+    _, areas, counts, centers = zip(*(row[:4] for row in recent))
     if max(areas) > 1.35 * min(areas) or len(set(counts)) != 1:
         return wait("unstable_shape")
     for axis in zip(*centers):
@@ -193,7 +193,13 @@ def confirm_more(area_samples, baseline, nb_baseline, now):
     min_abs = float(CFG.get("more_min_abs_area", 800))
     grew_area = ratio >= min_ratio and (cur - baseline) >= min_abs
     gain = int(CFG.get("more_min_blob_gain", 1))
-    grew_nb = cur_nb >= nb_baseline + gain
+    # Splitting one silhouette can create several contours at constant area.
+    grew_nb = (cur_nb >= nb_baseline + gain and
+               cur - baseline >= max(400, baseline * 0.15))
+    if base_score is not None and (grew_nb or grew_area):
+        delta = min(row[4] for row in recent) - base_score
+        if delta < 0.6:
+            return wait("score_gain=%.2f" % delta)
     if not grew_area and not grew_nb:
         # Gently nudge both baselines toward current to track slow drift.
         return (False, baseline * 0.9 + cur * 0.1, max(nb_baseline, cur_nb),
@@ -479,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.5")
+            body = dict(st, version="1.2.6")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -518,6 +524,7 @@ def recover_pile():
         r = analyze(image, BASELINES, MASK, WEIGHT)
         if r["quality"] == "ok" and r["candidate"]:
             STATE["pile_by_mode"][r["mode"]] = [r["total_area"], r["blobs"]]
+            STATE["score_by_mode"][r["mode"]] = r["score"]
             log.info("Recovered pile from event %s: %s", STATE["event_seq"], STATE["pile_by_mode"])
     except Exception as exc:
         log.warning("Could not recover pile: %s", exc)
@@ -611,6 +618,7 @@ def main():
                         STATE["history"] = []  # start collecting taken-evidence fresh
                         STATE["taken_reason"] = ""
                         STATE["pile_by_mode"] = {mode: [r["total_area"], r["blobs"]]}
+                        STATE["score_by_mode"] = {mode: r["score"]}
                         select_pile(STATE, mode)
                         event = "arrived"
                         log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
@@ -622,19 +630,22 @@ def main():
                     if not r["candidate"] or not r["centroid"]:
                         samples.clear()
                     else:
-                        samples.append((now, r["total_area"], r["blobs"], r["centroid"]))
+                        samples.append((now, r["total_area"], r["blobs"], r["centroid"], r["score"]))
                         del samples[:-int(CFG.get("more_max_samples", 60))]
                         more, area, count, mreason = confirm_more(
-                            samples, STATE["area_baseline"], STATE["nb_baseline"], now)
+                            samples, STATE["area_baseline"], STATE["nb_baseline"], now,
+                            STATE["score_by_mode"].get(mode))
                         if cool or not more:
                             STATE["area_baseline"] = area
                             STATE["nb_baseline"] = count
                             if area > 0:
                                 STATE["pile_by_mode"][mode] = [area, count]
+                                STATE["score_by_mode"].setdefault(mode, r["score"])
                     if more and cool and STATE["presence_verified"]:
                         samples.clear()
                         # Other modes still describe the old pile.
                         STATE["pile_by_mode"] = {mode: [area, count]}
+                        STATE["score_by_mode"] = {mode: r["score"]}
                         # A new parcel appeared on top of / beside the pile.
                         STATE["event_seq"] += 1
                         STATE["last_event"] = now
@@ -655,6 +666,7 @@ def main():
                         else:
                             log.info("Cleared unverified legacy presence without notification")
                         STATE["pile_by_mode"].clear()
+                        STATE["score_by_mode"].clear()
                         STATE["presence_verified"] = False
                         STATE["history"] = []
                         STATE["area_baseline"] = 0

@@ -42,7 +42,7 @@ class WatchTests(unittest.TestCase):
                        for i, a in enumerate(areas)]
             return confirm_more(samples, 1000, 1, 90)[0]
         self.assertTrue(added([2200]*4))
-        self.assertTrue(added([1000]*4, [2]*4))
+        self.assertFalse(added([1000]*4, [2]*4))
         self.assertFalse(added([1000]*3 + [32000]))
         self.assertFalse(added([1000]*4, [1,1,2,1]))
         self.assertFalse(added([2200]*4, drift=15))
@@ -74,7 +74,7 @@ class WatchTests(unittest.TestCase):
                 center = (142,113) if visible else None
                 h.append(dict(ts=now, cand=visible, centroid=center, usable=True,
                               mode="night", switch=False))
-                r = dict(candidate=visible, centroid=center, blobs=int(visible), total_area=833)
+                r = dict(score=1.59 if visible else 0, candidate=visible, centroid=center, blobs=int(visible), total_area=833)
                 env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h, now=now,
                            now_str=lambda: str(now), log=logging.getLogger())
                 exec(transition, env)
@@ -87,7 +87,7 @@ class WatchTests(unittest.TestCase):
         import logging
         state = new_state()
         state.update(state="present", presence_verified=True, event_seq=11,
-                     pile_by_mode={"night": [833, 1]})
+                     score_by_mode={"night": 1.59}, pile_by_mode={"night": [833, 1]})
         select_pile(state, "day")
         self.assertEqual(state["nb_baseline"], -1)
         state = json.loads(json.dumps(state))
@@ -96,7 +96,7 @@ class WatchTests(unittest.TestCase):
         events = []
         for i in range(16):
             now = 1000 + i*30
-            r = dict(candidate=True, centroid=(142,113), blobs=2, total_area=1540)
+            r = dict(score=2.97, candidate=True, centroid=(142,113), blobs=2, total_area=1540)
             h = state["history"]
             h.append(dict(ts=now, cand=True, usable=True, switch=False, mode="night"))
             env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
@@ -122,3 +122,10 @@ class WatchTests(unittest.TestCase):
                                  ("ok", {"candidate": True})):
             h[3]["empty_usable"] = can_count_empty(False, quality, dict(r, **changes))
             self.assertFalse(confirm_taken(h, 150)[0])
+
+    def test_one_delivery_contour_split(self):
+        # Production scores and counts. Stress the guard with synthetic area growth.
+        for area in (8000, 9500, 14000):
+            samples = [(i*30,area,4,(142,113),score)
+                       for i,score in enumerate([12.87,13.13,14.12,13.03])]
+            self.assertFalse(confirm_more(samples,8000,2,90,12.75)[0])
