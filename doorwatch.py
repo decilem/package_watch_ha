@@ -367,6 +367,13 @@ def is_candidate(score, blobs):
         return False
     if score >= CFG["candidate_score"]:
         return True
+    # Compact objects touching the sill can be partly hidden by the timestamp.
+    sill = CFG.get("sill_zone")
+    for area, _, x, y, w, h, cx, cy in blobs:
+        if (sill and sill[0] <= cx/W <= sill[2] and sill[1] <= cy/H <= sill[3]
+                and y <= 0.125*H and score >= 0.36 and area >= 260
+                and h >= 12 and area >= 0.42*w*h and 0.5 <= w/h <= 2.1):
+            return True
     # A compact parcel can occupy too little of the whole ROI.
     area, _, _, _, w, h, *_ = max(blobs, key=lambda b: b[0])
     return bool(score >= CFG.get("small_min_score", 1.0)
@@ -485,7 +492,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.6")
+            body = dict(st, version="1.2.7")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in

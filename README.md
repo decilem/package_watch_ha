@@ -111,6 +111,7 @@ embed 颜色：到达=绿 `0x2ECC71`，收走=蓝 `0x3498DB`，默认=橙 `0xE67
 | `arrived_lookback_s` / `arrived_min_cand` / `arrived_max_drift` / `arrived_min_span_s` | 到达判定的历史窗口、最少候选帧数、中心点最大漂移（px）、最小时间跨度 —— 用"位置静止"验证物体是真包裹而非路过的人 |
 | `more_window_s` / `more_min_samples` / `more_min_ratio` / `more_min_abs_area` / `more_min_blob_gain` / `more_max_samples` | 多包裹判定：面积跟踪窗口、最少样本数、面积增大比例阈值、绝对增量阈值（px）、块数增益阈值、样本缓冲上限 —— 面积与块数两信号互补，覆盖平摊与叠放两种新增包裹 |
 | `taken_lookback_s` / `taken_min_usable` / `taken_min_span_s` / `taken_day_proof` | 收走判定的历史窗口、连续空帧数、跨度、彩色帧数（升级时设为 0，允许纯夜视） |
+| `sill_zone` | 时间戳下方的门槛小件特例。480×270 下要求至少 260 像素、得分 0.36、高度 12 像素，并检查轮廓填充率和宽高比。其他机位可省略。 |
 | `small_min_score` / `small_min_area` | 总分至少 1.0 且最大变化块至少 400 像素，填充率至少 42%，宽高比 0.5～2。仍需连续静止确认 |
 | `night_hold_score` | 夜视下仍有有效变化块且得分 ≥ 1.0 时暂停收走判定 |
 | `exclude_polygons` | 归一化顶点坐标，示例遮住左侧门框，其他机位需按现场调整 |

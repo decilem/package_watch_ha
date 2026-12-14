@@ -6,6 +6,7 @@ import unittest
 
 root = Path(__file__).parent
 CFG = json.loads((root / "config.example.json").read_text())
+W,H = CFG["work"]
 tree = ast.parse((root / "doorwatch.py").read_text(encoding="utf8"))
 # Exercise the actual transition block without I/O or notification delivery.
 transition = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
@@ -58,8 +59,8 @@ class WatchTests(unittest.TestCase):
         box = (833, 1, 124, 95, 38, 38, 142, 113)
         self.assertTrue(is_candidate(1.58, [box]))
         self.assertFalse(is_candidate(0.03, []))
-        self.assertFalse(is_candidate(1.58, [(440, 1, 0, 0, 15, 45)]))
-        self.assertFalse(is_candidate(1.58, [(200, 1, 0, 0, 15, 15)]))
+        self.assertFalse(is_candidate(1.58, [(440, 1, 0, 0, 15, 45, 7, 22)]))
+        self.assertFalse(is_candidate(1.58, [(200, 1, 0, 0, 15, 15, 7, 7)]))
 
     def test_replay(self):
         import logging
@@ -129,3 +130,9 @@ class WatchTests(unittest.TestCase):
             samples = [(i*30,area,4,(142,113),score)
                        for i,score in enumerate([12.87,13.13,14.12,13.03])]
             self.assertFalse(confirm_more(samples,8000,2,90,12.75)[0])
+
+    def test_sill(self):
+        self.assertTrue(is_candidate(.40, [(285,1,110,30,26,18,123,36)]))
+        self.assertFalse(is_candidate(.40, [(285,1,220,30,26,18,233,36)]))
+        self.assertFalse(is_candidate(.40, [(285,1,110,30,38,9,123,34)]))
+        self.assertFalse(is_candidate(.40, [(190,1,110,30,26,18,123,36)]))
