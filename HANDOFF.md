@@ -44,34 +44,22 @@
 - **仓库只提交代码 + 脱敏示例**；真实 `config.json`、token、私钥、抓帧图一律不入库（`.gitignore` 已设防）。
 - 工作区根目录还有**真实运行配置副本**：`doorwatch_config.json`、`ha_automations.yaml`、`ha_configuration.yaml`、`ha_ssh_key`（在工作区根目录，可能过时，禁止整份覆盖线上 HA 配置）。
 
-## 4. 凭据都在哪（重要，勿泄露）
+## 4. 凭据
 
-| 凭据 | 位置 | 用途 |
-|---|---|---|
-| 本机凭据源 | `C:\Users\DEC\WorkBuddy\spaces\password.yaml`（**父目录**） | 键：`istoreos` / `HAssh` / `doorcam` / `discordbottoken` |
-| HA SSH 私钥 | 本机 `ha_ssh_key`（+HA 加载项已配公钥） | 我 SSH 进 HA |
-| 软路由登录 | password.yaml 的 `istoreos`，**密码认证**（无密钥），用 plink/pscp 传密码 | 连软路由 |
-| Discord token | password.yaml `discordbottoken` + HA `/config/.discord_token` | 推送 |
-
-> ⚠️ 密码值永远不进日志、不进仓库、不硬编码。需要时从 `password.yaml` 读入 shell 变量。
+Windows 工作区父目录的 SERVER.md 提供 KeePass Agent 库索引。通过 homelab-vault check 和 run 按需注入，软路由使用 ISTOREOS_PASSWORD，摄像头使用 DOORCAM_PASSWORD，QQ 机器人使用 QQ_APP_ID、QQ_APP_SECRET。旧 YAML 已停用。不要打印、提交或在命令行中展开凭据。HA SSH 仍优先用本机已授权密钥。
 
 ## 5. 连接与部署命令（备忘）
 
 ### 连 HA（密钥认证）
 ```bash
-ssh -i ha_ssh_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=./.ha_known_hosts -p 22 root@10.0.0.88 '<cmd>'
+ssh -i ha_ssh_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=./.ha_known_hosts -p 22 root@10.0.0.88 '<cmd>'
 ```
 - HA 前端端口是 **80**，Core API 用 `http://10.0.0.88/...`（不是 8123、也不是 SSH 容器里的 127.0.0.1）。
 - 重启 Core：`curl -X POST -H "Authorization: Bearer $SUPERVISOR_TOKEN" http://supervisor/core/restart`（`ha core reload` 有时不生效，直接用 restart）。
 
-### 连软路由（密码认证，PuTTY 工具）
-```bash
-export PW=$(grep '^istoreos:' ../password.yaml | cut -d: -f2- | tr -d '\r\n' | sed 's/^[[:space:]]*//')
-echo "$PW" | plink -ssh -batch -pw "$(cat)" root@10.0.0.1 '<cmd>'
-# 传文件用 pscp：
-"/c/Program Files/PuTTY/pscp" -batch -pw "$PW" 本地文件 root@10.0.0.1:/overlay/upper/opt/doorwatch/
-```
-> ⚠️ 大 base64 内容别放 plink 命令行（会 Argument list too long），用 pscp 传文件。
+### 连软路由
+
+按 SERVER.md 使用已授权身份与已核验的 SSH 主机密钥连接。不要将密码放入 plink 或 pscp 参数。
 
 ### 改完判定代码后的标准流程
 1. 本地改 `package_watch_ha/doorwatch.py`（或 config），语法/逻辑自测。
