@@ -1,5 +1,12 @@
 # package_watch_ha
 
+## 当前部署的 QQ 通知
+
+保留 HA 原 shell_command 接口。将 notify_router.sh 安装到 /config/scripts/discord_notify.sh，qq_notify.py 安装到同目录。包裹到了、包裹已收走、儿童房夜间提醒发送到指定 QQ 群，其他标题继续走原 Discord 脚本。手机与厨房小爱不变。
+
+/config/.qq_notify.json 仅 root 可读，字段 app、secret、group、gate 对应 QQ AppID、Secret、群 openid、儿童房服务授权密钥。不要提交此文件。发送结果记录于 /config/.qq_notify.log。只使用 60 秒内的门口快照，儿童房只领取触发帧。无照片或上传失败时尝试纯文字，主动消息受平台额度限制。回退时恢复 HA 上的 discord_notify.sh.preqq。
+
+
 用摄像头做**固定机位门口包裹检测**：自动判断「包裹到了 / 包裹已收走」，并通过 Home Assistant 手机 App + Discord 双渠道推送（带现场快照图）。
 
 一个纯家庭局域网方案：画面不出内网，判定跑在软路由上，通知走 HA。对实时性要求不高（允许几十秒延迟），换取稳定、低误报。
