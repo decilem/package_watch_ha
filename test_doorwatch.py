@@ -16,7 +16,7 @@ end = next(i for i, node in enumerate(transition.body)
            and node.targets[0].id == "b")
 transition = compile(ast.Module(transition.body[:end], type_ignores=[]), "doorwatch.py", "exec")
 tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty"))]
+             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty", "parcel_cleared"))]
 exec(compile(tree, "doorwatch.py", "exec"))
 
 
@@ -136,3 +136,58 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(is_candidate(.40, [(285,1,220,30,26,18,233,36)]))
         self.assertFalse(is_candidate(.40, [(285,1,110,30,38,9,123,34)]))
         self.assertFalse(is_candidate(.40, [(190,1,110,30,26,18,123,36)]))
+
+    def test_parcel_region_cleared(self):
+        def make_grid(rects):
+            g = [[False] * 120 for _ in range(120)]
+            for x, y, w, h in rects:
+                for yy in range(y, y + h):
+                    for xx in range(x, x + w):
+                        g[yy][xx] = True
+            return g
+
+        # A: Original parcel removed, sunlight patch appears elsewhere.
+        boxes = [[10, 10, 20, 20]]
+        sunlight = make_grid([(80, 80, 25, 25)])
+        self.assertTrue(parcel_cleared(sunlight, boxes))
+        h = [dict(ts=i * 30, mode="day", usable=True, switch=False, cand=True,
+                  parcel_cleared=True, blobs=1, score=1.6) for i in range(5)]
+        ok, reason = confirm_taken(h, 120)
+        self.assertTrue(ok)
+        self.assertIn("parcel_cleared", reason)
+
+        # B: Big parcel removed, small parcel remains -> must NOT clear.
+        two_boxes = [[10, 10, 30, 30], [50, 10, 10, 10]]
+        small_left = make_grid([(52, 12, 6, 6)])
+        self.assertFalse(parcel_cleared(small_left, two_boxes))
+
+        # C: Empty recorded boxes -> never claim cleared.
+        self.assertFalse(parcel_cleared(make_grid([]), []))
+
+        # D: State transition replay with sunlight interference after removal.
+        import logging
+        state = new_state()
+        events = []
+        for i in range(9):
+            now = 1000 + i * 30
+            present_frame = i < 4
+            grid = make_grid([(10, 10, 20, 20)]) if present_frame else sunlight
+            cleared = (state["state"] == "present" and state["presence_verified"]
+                       and parcel_cleared(grid, state["parcel_boxes_by_mode"].get("day")))
+            h = state["history"]
+            h.append(dict(ts=now, mode="day", usable=True, switch=False, cand=True,
+                          parcel_cleared=cleared, centroid=(20, 20) if present_frame else (92, 92),
+                          blobs=1, score=9.2 if present_frame else 1.6))
+            r = dict(score=9.2 if present_frame else 1.6, candidate=True,
+                     centroid=(20, 20) if present_frame else (92, 92),
+                     blobs=1, total_area=400 if present_frame else 625,
+                     blob_boxes=[[10, 10, 20, 20]] if present_frame else [[80, 80, 25, 25]],
+                     changed=grid)
+            env = dict(globals(), mode="day", STATE=state, event="", r=r, h=h, now=now,
+                       now_str=lambda: str(now), log=logging.getLogger())
+            exec(transition, env)
+            if env["event"]:
+                events.append(env["event"])
+        self.assertEqual(events, ["arrived", "taken"])
+        self.assertEqual(state["state"], "absent")
+        self.assertEqual(state["parcel_boxes_by_mode"], {})

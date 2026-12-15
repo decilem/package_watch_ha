@@ -10,6 +10,13 @@
 
 ## [Unreleased]
 
+## [1.2.8] - 2026-12-15
+
+- 收走判定增加「已确认包裹区域清空」追踪（`parcel_boxes_by_mode` + `parcel_cleared`）：到达/追加确认时记录包裹边界框，当所有已确认包裹框内前景残留均低于 `parcel_clear_ratio`（默认 0.12）并持续满足收走窗口（连续 5 帧、跨度 ≥120s）时，即使画面其他角落有光影干扰也能正常确认收走；部分取走仍有包裹残留时不会误报。
+- 补充 4 组区域清空及端到端状态机单元测试（共 10 项通过）。
+- Agent: Antigravity
+- Model: Gemini
+
 ## [1.2.7] - 2026-12-14
 
 - 缩小门槛附近的时间戳遮罩，在 sill_zone 内增加紧凑小件检测，保留原有连续静止确认。升级时同步 config.example.json 中的 sill_zone 和前三个 exclude_rects。

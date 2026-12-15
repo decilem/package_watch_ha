@@ -55,7 +55,8 @@ def new_state():
             # multi-parcel: running baselines of the parcel pile size (px area)
             # and blob count while present; a sustained jump in either means
             # "another parcel added" (flat = area, stacked = blob count).
-            "score_by_mode": {}, "pile_by_mode": {}, "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
+            "score_by_mode": {}, "pile_by_mode": {}, "parcel_boxes_by_mode": {},
+            "area_baseline": 0, "area_samples": [], "nb_baseline": -1}
 
 
 def load_state():
@@ -79,6 +80,29 @@ def can_count_empty(usable, quality, r):
                       and r["score"] < CFG["candidate_score"] * 0.3)
 
 
+def parcel_cleared(changed, boxes):
+    """True when every recorded parcel box has almost no foreground left."""
+    if not boxes or changed is None:
+        return False
+    max_ratio = float(CFG.get("parcel_clear_ratio", 0.12))
+    h, w = len(changed), len(changed[0])
+    checked = 0
+    for x, y, bw, bh in boxes:
+        x1, y1 = max(0, int(x)), max(0, int(y))
+        x2, y2 = min(w, int(x + bw)), min(h, int(y + bh))
+        area = (x2 - x1) * (y2 - y1)
+        if area <= 0:
+            continue
+        checked += 1
+        sub = (changed[y1:y2, x1:x2] if hasattr(changed, "ndim")
+               else [row[x1:x2] for row in changed[y1:y2]])
+        filled = (int(sub.sum()) if hasattr(sub, "sum")
+                  else sum(int(bool(v)) for row in sub for v in row))
+        if filled / area >= max_ratio:
+            return False
+    return checked > 0
+
+
 def confirm_taken(history, now):
     """Only the uninterrupted empty tail counts, including in infrared."""
     empty = []
@@ -87,10 +111,13 @@ def confirm_taken(history, now):
     for h in reversed(history):
         if now - h["ts"] > CFG.get("taken_lookback_s", 300):
             break
-        if not h.get("empty_usable", h["usable"]) or h["switch"] or h["cand"]:
+        cleared = bool(h.get("parcel_cleared"))
+        if not h.get("empty_usable", h["usable"]) or h["switch"]:
+            break
+        if h["cand"] and not cleared:
             break
         # A dim parcel can drop below the arrival threshold after lights go out.
-        if (h["mode"] == "night" and h.get("blobs", 0)
+        if (h["mode"] == "night" and not cleared and h.get("blobs", 0)
                 and h["score"] >= CFG.get("night_hold_score", 1.0)):
             break
         if not 0 <= prev - h["ts"] <= gap or h["mode"] != history[-1]["mode"]:
@@ -107,7 +134,8 @@ def confirm_taken(history, now):
         return False, "recent_switch"
     if sum(h["mode"] == "day" for h in empty) < CFG.get("taken_day_proof", 0):
         return False, "no_day_proof"
-    return True, "confirmed(%s span=%.0fs)" % (empty[0]["mode"], span)
+    tag = " parcel_cleared" if any(h.get("parcel_cleared") and h["cand"] for h in empty) else ""
+    return True, "confirmed(%s%s span=%.0fs)" % (empty[0]["mode"], tag, span)
 
 
 def save_state(st):
@@ -397,7 +425,7 @@ def analyze(img, baselines, mask, weight):
                 "candidate": False, "score": 0.0, "blobs": 0, "debug": None,
                 "cur_n": cur, "base": cur, "diff": np.zeros((H, W), np.uint8),
                 "changed": np.zeros((H, W), bool), "centroid": None,
-                "total_area": 0, "blob_centroids": []}
+                "total_area": 0, "blob_centroids": [], "blob_boxes": []}
 
     m = mask > 0
     sharp = float(cv2.Laplacian(np.clip(cur, 0, 255).astype(np.uint8), cv2.CV_64F).var())
@@ -471,7 +499,8 @@ def analyze(img, baselines, mask, weight):
             "score": round(score, 3), "blobs": len(blobs), "debug": dbg,
             "cur_n": cur_n, "base": base, "diff": diff, "changed": changed,
             "centroid": centroid, "total_area": total_area,
-            "blob_centroids": [(b[6], b[7]) for b in blobs]}
+            "blob_centroids": [(b[6], b[7]) for b in blobs],
+            "blob_boxes": [[b[2], b[3], b[4], b[5]] for b in blobs]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -492,7 +521,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.7")
+            body = dict(st, version="1.2.8")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -532,6 +561,8 @@ def recover_pile():
         if r["quality"] == "ok" and r["candidate"]:
             STATE["pile_by_mode"][r["mode"]] = [r["total_area"], r["blobs"]]
             STATE["score_by_mode"][r["mode"]] = r["score"]
+            if r.get("blob_boxes"):
+                STATE["parcel_boxes_by_mode"][r["mode"]] = list(r["blob_boxes"])
             log.info("Recovered pile from event %s: %s", STATE["event_seq"], STATE["pile_by_mode"])
     except Exception as exc:
         log.warning("Could not recover pile: %s", exc)
@@ -588,9 +619,14 @@ def main():
             # Record this frame into the rolling history used by confirm_taken.
             # 'switch' marks the exact frame a day/night transition happened.
             h = STATE["history"]
+            cleared = (usable and STATE["state"] == "present"
+                       and STATE["presence_verified"]
+                       and parcel_cleared(r.get("changed"),
+                                          STATE["parcel_boxes_by_mode"].get(mode)))
             h.append({"ts": now, "mode": mode, "cand": bool(r["candidate"]),
                       "score": r["score"], "blobs": r["blobs"], "usable": usable,
                       "empty_usable": can_count_empty(usable, quality, r),
+                      "parcel_cleared": cleared,
                       "centroid": r.get("centroid"),
                       "switch": (mode != last_mode_before if last_mode_before is not None
                                  else False)})
@@ -626,6 +662,7 @@ def main():
                         STATE["taken_reason"] = ""
                         STATE["pile_by_mode"] = {mode: [r["total_area"], r["blobs"]]}
                         STATE["score_by_mode"] = {mode: r["score"]}
+                        STATE["parcel_boxes_by_mode"] = {mode: list(r.get("blob_boxes", []))}
                         select_pile(STATE, mode)
                         event = "arrived"
                         log.info("EVENT arrived (seq=%d) %s", STATE["event_seq"], areason)
@@ -648,11 +685,14 @@ def main():
                             if area > 0:
                                 STATE["pile_by_mode"][mode] = [area, count]
                                 STATE["score_by_mode"].setdefault(mode, r["score"])
+                                if r.get("blob_boxes"):
+                                    STATE["parcel_boxes_by_mode"].setdefault(mode, list(r["blob_boxes"]))
                     if more and cool and STATE["presence_verified"]:
                         samples.clear()
                         # Other modes still describe the old pile.
                         STATE["pile_by_mode"] = {mode: [area, count]}
                         STATE["score_by_mode"] = {mode: r["score"]}
+                        STATE["parcel_boxes_by_mode"] = {mode: list(r.get("blob_boxes", []))}
                         # A new parcel appeared on top of / beside the pile.
                         STATE["event_seq"] += 1
                         STATE["last_event"] = now
@@ -674,6 +714,7 @@ def main():
                             log.info("Cleared unverified legacy presence without notification")
                         STATE["pile_by_mode"].clear()
                         STATE["score_by_mode"].clear()
+                        STATE["parcel_boxes_by_mode"].clear()
                         STATE["presence_verified"] = False
                         STATE["history"] = []
                         STATE["area_baseline"] = 0
