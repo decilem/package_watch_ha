@@ -7,6 +7,7 @@ absent -> present -> absent state machine. Exposes /state, /snapshot.jpg,
 /debug.jpg over HTTP and mirrors snapshots into HA's /config/www via SSH.
 """
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -40,7 +41,8 @@ log = logging.getLogger("doorwatch")
 state_lock = threading.Lock()
 latest = {"jpg": b"", "debug": b"", "score": 0.0, "mode": "unknown",
           "quality": "starting", "candidate": False, "blobs": 0,
-          "sat": 0.0, "last_check": "", "event": ""}
+          "sat": 0.0, "last_check": "", "event": "", "grab_source": ""}
+_last_rtsp_digest = None
 
 
 def now_str():
@@ -277,13 +279,42 @@ def save_baseline(mode, arr):
                 [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
 
-def grab_frame():
-    """Read the frame that HA just wrote via camera.snapshot, over SSH."""
+def grab_frame_ha():
+    """Read the frame that HA wrote via camera.snapshot, over SSH."""
     raw, mtime = uploader.get_with_mtime("door_watch.jpg")
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise RuntimeError("HA snapshot is not a decodable JPEG")
-    return img, max(0.0, time.time() - float(mtime))
+    return img, max(0.0, time.time() - float(mtime)), "ha"
+
+
+def grab_frame_rtsp():
+    """Grab one live frame directly from RTSP via ffmpeg (never log RTSP URL)."""
+    global _last_rtsp_digest
+    p = subprocess.run([FFMPEG, "-loglevel", "quiet", "-rtsp_transport", "tcp",
+                        "-i", RTSP, "-frames:v", "1", "-f", "image2pipe",
+                        "-vcodec", "mjpeg", "-"], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, timeout=8)
+    if p.returncode != 0 or not p.stdout:
+        raise RuntimeError("RTSP frame grab failed")
+    digest = hashlib.sha256(p.stdout).digest()
+    if digest == _last_rtsp_digest:
+        raise RuntimeError("RTSP duplicate frame")
+    img = cv2.imdecode(np.frombuffer(p.stdout, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("RTSP frame is not a decodable JPEG")
+    _last_rtsp_digest = digest
+    return img, 0.0, "rtsp"
+
+
+def grab_frame():
+    """Prefer direct RTSP when configured; fall back to HA snapshot on error."""
+    if CFG.get("grab_source", "rtsp") == "rtsp" and RTSP:
+        try:
+            return grab_frame_rtsp()
+        except Exception as e:
+            log.warning("RTSP grab failed (%s), falling back to HA snapshot", type(e).__name__)
+    return grab_frame_ha()
 
 
 def encode_jpeg(img, width=1280, quality=82):
@@ -521,12 +552,12 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.2.8")
+            body = dict(st, version="1.3.0")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
                          ("score", "mode", "quality", "candidate", "blobs",
-                          "sat", "last_check", "event")})
+                          "sat", "last_check", "event", "grab_source")})
             self._send(json.dumps(body, ensure_ascii=False).encode(), "application/json")
         elif path in ("/snapshot.jpg", "/snapshot"):
             self._send(snap["jpg"] or b"", "image/jpeg",
@@ -596,7 +627,7 @@ def main():
         t0 = time.time()
         event = ""
         try:
-            img, snap_age = grab_frame()
+            img, snap_age, grab_src = grab_frame()
             r = analyze(img, BASELINES, MASK, WEIGHT)
             now = time.time()
             mode = r["mode"]
@@ -746,7 +777,8 @@ def main():
                                "score": r["score"], "mode": mode,
                                "quality": quality, "candidate": r["candidate"],
                                "blobs": r["blobs"], "sat": round(r["sat"], 1),
-                               "last_check": now_str(), "event": event})
+                               "last_check": now_str(), "event": event,
+                               "grab_source": grab_src})
 
             if event:
                 # Snapshot first, then notify, so the push always has its image.

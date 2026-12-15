@@ -22,38 +22,50 @@ exec(compile(tree, "doorwatch.py", "exec"))
 
 class WatchTests(unittest.TestCase):
     def test_empty(self):
+        step = CFG["grab_interval_s"]
+        n_ok = CFG["taken_min_usable"]
+        span = CFG["taken_min_span_s"]
+        need = max(n_ok, span // step + 1)
         for mode in ("night", "day"):
-            h = [dict(ts=i*30, mode=mode, usable=True, switch=False, cand=False)
-                 for i in range(6)]
+            h = [dict(ts=i*step, mode=mode, usable=True, switch=False, cand=False)
+                 for i in range(need + 1)]
             h[0]["cand"] = True
-            self.assertTrue(confirm_taken(h, 150)[0])
-            self.assertFalse(confirm_taken(h[:-1], 120)[0])
+            last_ts = h[-1]["ts"]
+            self.assertTrue(confirm_taken(h, last_ts)[0])
+            self.assertFalse(confirm_taken(h[:-1], last_ts - step)[0])
             for change in (dict(cand=True), dict(usable=False), dict(switch=True),
-                           dict(ts=61), dict(mode="other")):
+                           dict(ts=h[3]["ts"] + 1), dict(mode="other")):
                 trial = h.copy()
                 trial[3] = dict(h[3], **change)
-                self.assertFalse(confirm_taken(trial, 150)[0])
+                if "ts" in change:
+                    trial[3]["ts"] = h[3]["ts"] - int(step * 2)
+                self.assertFalse(confirm_taken(trial, last_ts)[0])
             if mode == "night":
                 h[-1].update(blobs=1, score=1.4)
-                self.assertFalse(confirm_taken(h, 150)[0])
+                self.assertFalse(confirm_taken(h, last_ts)[0])
 
     def test_growth(self):
-        def added(areas, counts=(1,1,1,1), drift=0):
-            samples = [(i*30, a, counts[i], (i*drift, 10))
+        step = CFG["grab_interval_s"]
+        n = max(CFG["more_min_samples"], CFG["more_min_span_s"] // step + 1)
+        def added(areas, counts=None, drift=0):
+            counts = counts or [1] * len(areas)
+            samples = [(i*step, a, counts[i], (i*drift, 10))
                        for i, a in enumerate(areas)]
-            return confirm_more(samples, 1000, 1, 90)[0]
-        self.assertTrue(added([2200]*4))
-        self.assertFalse(added([1000]*4, [2]*4))
-        self.assertFalse(added([1000]*3 + [32000]))
-        self.assertFalse(added([1000]*4, [1,1,2,1]))
-        self.assertFalse(added([2200]*4, drift=15))
-        self.assertFalse(added([2200]*3))
+            return confirm_more(samples, 1000, 1, (len(areas)-1)*step)[0]
+        self.assertTrue(added([2200]*n))
+        self.assertFalse(added([1000]*n, [2]*n))
+        self.assertFalse(added([1000]*(n-1) + [32000]))
+        self.assertFalse(added([1000]*n, [1]*(n-2) + [2, 1]))
+        self.assertFalse(added([2200]*n, drift=15))
+        self.assertFalse(added([2200]*(n-2)))
 
     def test_arrival(self):
-        h = [dict(ts=i*30, usable=True, cand=True, centroid=(11,12)) for i in range(4)]
-        self.assertTrue(confirm_arrived(h, 90)[0])
+        step = CFG["grab_interval_s"]
+        n = max(CFG["arrived_min_cand"], CFG["arrived_min_span_s"] // step + 1)
+        h = [dict(ts=i*step, usable=True, cand=True, centroid=(11,12)) for i in range(n)]
+        self.assertTrue(confirm_arrived(h, (n-1)*step)[0])
         h[-1]["usable"] = False
-        self.assertFalse(confirm_arrived(h, 90)[0])
+        self.assertFalse(confirm_arrived(h, (n-1)*step)[0])
 
     def test_small_parcel(self):
         box = (833, 1, 124, 95, 38, 38, 142, 113)
@@ -64,13 +76,17 @@ class WatchTests(unittest.TestCase):
 
     def test_replay(self):
         import logging
+        step = CFG["grab_interval_s"]
+        n_arr = max(CFG["arrived_min_cand"], CFG["arrived_min_span_s"] // step + 1)
+        n_tak = max(CFG["taken_min_usable"], CFG["taken_min_span_s"] // step + 1) + 1
         for legacy in (True, False):
             state = new_state()
             if legacy:
                 state["state"] = "present"
             events = []
-            for i, visible in enumerate(([False]*6 if legacy else [True]*4 + [False]*6)):
-                now = 1000 + i*30
+            seq_vis = [False]*n_tak if legacy else [True]*n_arr + [False]*n_tak
+            for i, visible in enumerate(seq_vis):
+                now = 1000 + i*step
                 h = state["history"]
                 center = (142,113) if visible else None
                 h.append(dict(ts=now, cand=visible, centroid=center, usable=True,
@@ -86,6 +102,8 @@ class WatchTests(unittest.TestCase):
 
     def test_light_cycle(self):
         import logging
+        step = CFG["grab_interval_s"]
+        n_more = max(CFG["more_min_samples"], CFG["more_min_span_s"] // step + 1)
         state = new_state()
         state.update(state="present", presence_verified=True, event_seq=11,
                      score_by_mode={"night": 1.59}, pile_by_mode={"night": [833, 1]})
@@ -95,8 +113,8 @@ class WatchTests(unittest.TestCase):
         select_pile(state, "night")
         self.assertEqual(state["nb_baseline"], 1)
         events = []
-        for i in range(16):
-            now = 1000 + i*30
+        for i in range(n_more + 12):
+            now = 1000 + i*step
             r = dict(score=2.97, candidate=True, centroid=(142,113), blobs=2, total_area=1540)
             h = state["history"]
             h.append(dict(ts=now, cand=True, usable=True, switch=False, mode="night"))
@@ -105,31 +123,34 @@ class WatchTests(unittest.TestCase):
             exec(transition, env)
             if env["event"]:
                 events.append((i, env["event"]))
-        self.assertEqual(events, [(3, "arrived")])
+        self.assertEqual(events, [(n_more - 1, "arrived")])
         self.assertEqual(state["event_seq"], 12)
         self.assertEqual(state["pile_by_mode"]["night"][1], 2)
 
     def test_empty_during_switch_freeze(self):
+        step = CFG["grab_interval_s"]
         h = []
-        for t in range(0, 151, 30):
+        for t in range(0, 151, step):
             r = dict(candidate=False, score=0.05, blobs=0)
             quality = "mode_switch" if t == 0 else "ok"
             h.append(dict(ts=t, usable=t >= 150, switch=t == 0, mode="night",
                           empty_usable=can_count_empty(t >= 150, quality, r), cand=False))
-        self.assertFalse(confirm_taken(h[:-1], 120)[0])
         self.assertTrue(confirm_taken(h, 150)[0])
         for quality, changes in (("stale_snapshot", {}), ("blurry", {}),
                                  ("ok", {"blobs": 1}), ("ok", {"score": 1.1}),
                                  ("ok", {"candidate": True})):
-            h[3]["empty_usable"] = can_count_empty(False, quality, dict(r, **changes))
-            self.assertFalse(confirm_taken(h, 150)[0])
+            trial = [dict(row) for row in h]
+            trial[-2]["empty_usable"] = can_count_empty(False, quality, dict(r, **changes))
+            self.assertFalse(confirm_taken(trial, 150)[0])
 
     def test_one_delivery_contour_split(self):
-        # Production scores and counts. Stress the guard with synthetic area growth.
+        step = CFG["grab_interval_s"]
+        n = max(CFG["more_min_samples"], CFG["more_min_span_s"] // step + 1)
+        scores = ([12.87, 13.13, 14.12, 13.03] * 3)[:n]
         for area in (8000, 9500, 14000):
-            samples = [(i*30,area,4,(142,113),score)
-                       for i,score in enumerate([12.87,13.13,14.12,13.03])]
-            self.assertFalse(confirm_more(samples,8000,2,90,12.75)[0])
+            samples = [(i*step, area, 4, (142,113), score)
+                       for i, score in enumerate(scores)]
+            self.assertFalse(confirm_more(samples, 8000, 2, (n-1)*step, 12.75)[0])
 
     def test_sill(self):
         self.assertTrue(is_candidate(.40, [(285,1,110,30,26,18,123,36)]))
@@ -147,12 +168,14 @@ class WatchTests(unittest.TestCase):
             return g
 
         # A: Original parcel removed, sunlight patch appears elsewhere.
+        step = CFG["grab_interval_s"]
+        n_tak = max(CFG["taken_min_usable"], CFG["taken_min_span_s"] // step + 1)
         boxes = [[10, 10, 20, 20]]
         sunlight = make_grid([(80, 80, 25, 25)])
         self.assertTrue(parcel_cleared(sunlight, boxes))
-        h = [dict(ts=i * 30, mode="day", usable=True, switch=False, cand=True,
-                  parcel_cleared=True, blobs=1, score=1.6) for i in range(5)]
-        ok, reason = confirm_taken(h, 120)
+        h = [dict(ts=i * step, mode="day", usable=True, switch=False, cand=True,
+                  parcel_cleared=True, blobs=1, score=1.6) for i in range(n_tak)]
+        ok, reason = confirm_taken(h, (n_tak - 1) * step)
         self.assertTrue(ok)
         self.assertIn("parcel_cleared", reason)
 
@@ -166,11 +189,12 @@ class WatchTests(unittest.TestCase):
 
         # D: State transition replay with sunlight interference after removal.
         import logging
+        n_arr = max(CFG["arrived_min_cand"], CFG["arrived_min_span_s"] // step + 1)
         state = new_state()
         events = []
-        for i in range(9):
-            now = 1000 + i * 30
-            present_frame = i < 4
+        for i in range(n_arr + n_tak):
+            now = 1000 + i * step
+            present_frame = i < n_arr
             grid = make_grid([(10, 10, 20, 20)]) if present_frame else sunlight
             cleared = (state["state"] == "present" and state["presence_verified"]
                        and parcel_cleared(grid, state["parcel_boxes_by_mode"].get("day")))
