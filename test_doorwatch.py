@@ -215,3 +215,44 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(events, ["arrived", "taken"])
         self.assertEqual(state["state"], "absent")
         self.assertEqual(state["parcel_boxes_by_mode"], {})
+
+    def test_day_taken_hold_and_sill_ratio(self):
+        # 2026-12-17 14:22 regression: sill parcel ~47x22 (w/h=2.14) must stay candidate,
+        # and even if cand drops to False while blobs remain and parcel box is not cleared,
+        # daytime confirm_taken must NOT false-trigger.
+        self.assertTrue(is_candidate(0.95, [(560, 1, 102, 30, 47, 22, 125, 41)]))
+        # 2026-12-16 09:21 regression: low-score ambient patch (1.15) outside sill is rejected.
+        self.assertFalse(is_candidate(1.15, [(500, 1, 200, 150, 25, 25, 212, 162)]))
+        step = CFG["grab_interval_s"]
+        n_tak = max(CFG["taken_min_usable"], CFG["taken_min_span_s"] // step + 1)
+        h = [dict(ts=i * step, mode="day", usable=True, switch=False, cand=False,
+                  blobs=1, score=0.98, parcel_cleared=False, has_parcel_boxes=True)
+             for i in range(n_tak)]
+        self.assertFalse(confirm_taken(h, (n_tak - 1) * step)[0])
+
+    def test_score_drift_tracks_ambient_light(self):
+        # 2026-12-16 10:10 regression: gradual ambient score rise in present state must
+        # nudge score_by_mode so a later contour split does not false-trigger more.
+        import logging
+        step = CFG["grab_interval_s"]
+        state = new_state()
+        state.update(state="present", presence_verified=True, event_seq=46,
+                     last_event=0.0, area_baseline=1500.0, nb_baseline=3,
+                     pile_by_mode={"night": [1500.0, 3]},
+                     score_by_mode={"night": 1.24})
+        events = []
+        for i in range(25):
+            now = 1000 + i * step
+            sc = 1.24 + i * 0.15
+            r = dict(score=round(sc, 2), candidate=True, centroid=(140, 110),
+                     blobs=3, total_area=1550, blob_boxes=[[120, 90, 40, 40]])
+            h = state["history"]
+            h.append(dict(ts=now, mode="night", usable=True, switch=False, cand=True,
+                          blobs=3, score=r["score"]))
+            env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
+                       now=now, now_str=lambda: str(now), log=logging.getLogger())
+            exec(transition, env)
+            if env["event"]:
+                events.append(env["event"])
+        self.assertEqual(events, [])
+        self.assertGreater(state["score_by_mode"]["night"], 3.0)

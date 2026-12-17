@@ -118,10 +118,13 @@ def confirm_taken(history, now):
             break
         if h["cand"] and not cleared:
             break
-        # A dim parcel can drop below the arrival threshold after lights go out.
-        if (h["mode"] == "night" and not cleared and h.get("blobs", 0)
-                and h["score"] >= CFG.get("night_hold_score", 1.0)):
-            break
+        # Never declare taken while blobs remain and the recorded parcel box is not cleared,
+        # or while a substantial blob still sits in the ROI (day or night).
+        if not cleared and h.get("blobs", 0):
+            if h.get("has_parcel_boxes"):
+                break
+            if h["score"] >= CFG.get("hold_score", CFG.get("night_hold_score", 1.0)):
+                break
         if not 0 <= prev - h["ts"] <= gap or h["mode"] != history[-1]["mode"]:
             break
         empty.append(h)
@@ -431,11 +434,11 @@ def is_candidate(score, blobs):
     for area, _, x, y, w, h, cx, cy in blobs:
         if (sill and sill[0] <= cx/W <= sill[2] and sill[1] <= cy/H <= sill[3]
                 and y <= 0.125*H and score >= 0.36 and area >= 260
-                and h >= 12 and area >= 0.42*w*h and 0.5 <= w/h <= 2.1):
+                and h >= 12 and area >= 0.42*w*h and 0.5 <= w/h <= 2.5):
             return True
     # A compact parcel can occupy too little of the whole ROI.
     area, _, _, _, w, h, *_ = max(blobs, key=lambda b: b[0])
-    return bool(score >= CFG.get("small_min_score", 1.0)
+    return bool(score >= CFG.get("small_min_score", 1.35)
                 and area >= CFG.get("small_min_area", 400)
                 and area >= 0.42 * w * h and 0.5 <= w / h <= 2.0)
 
@@ -552,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.3.0")
+            body = dict(st, version="1.3.1")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -650,14 +653,15 @@ def main():
             # Record this frame into the rolling history used by confirm_taken.
             # 'switch' marks the exact frame a day/night transition happened.
             h = STATE["history"]
+            boxes = STATE["parcel_boxes_by_mode"].get(mode)
             cleared = (usable and STATE["state"] == "present"
                        and STATE["presence_verified"]
-                       and parcel_cleared(r.get("changed"),
-                                          STATE["parcel_boxes_by_mode"].get(mode)))
+                       and parcel_cleared(r.get("changed"), boxes))
             h.append({"ts": now, "mode": mode, "cand": bool(r["candidate"]),
                       "score": r["score"], "blobs": r["blobs"], "usable": usable,
                       "empty_usable": can_count_empty(usable, quality, r),
                       "parcel_cleared": cleared,
+                      "has_parcel_boxes": bool(boxes),
                       "centroid": r.get("centroid"),
                       "switch": (mode != last_mode_before if last_mode_before is not None
                                  else False)})
@@ -715,7 +719,12 @@ def main():
                             STATE["nb_baseline"] = count
                             if area > 0:
                                 STATE["pile_by_mode"][mode] = [area, count]
-                                STATE["score_by_mode"].setdefault(mode, r["score"])
+                                if mode not in STATE["score_by_mode"]:
+                                    STATE["score_by_mode"][mode] = r["score"]
+                                elif not more and mreason.startswith("ratio="):
+                                    # Track slow ambient light drift just like area_baseline does.
+                                    STATE["score_by_mode"][mode] = round(
+                                        STATE["score_by_mode"][mode] * 0.9 + r["score"] * 0.1, 3)
                                 if r.get("blob_boxes"):
                                     STATE["parcel_boxes_by_mode"].setdefault(mode, list(r["blob_boxes"]))
                     if more and cool and STATE["presence_verified"]:
