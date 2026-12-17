@@ -1,5 +1,7 @@
 # package_watch_ha
 
+> **Vibecoding 项目**：本项目由人与 AI Agent 协作（Vibe Coding）完成，各版本变更及参与开发的 Agent / Model 详见 [`CHANGELOG.md`](CHANGELOG.md)。
+
 ## 当前部署的 QQ 通知
 
 保留 HA 原 shell_command 接口。将 notify_router.sh 安装到 /config/scripts/discord_notify.sh，qq_notify.py 安装到同目录。包裹到了、包裹已收走、儿童房夜间提醒发送到指定 QQ 群，其他标题继续走原 Discord 脚本。手机与厨房小爱不变。
