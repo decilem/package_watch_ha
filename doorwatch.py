@@ -443,6 +443,41 @@ def is_candidate(score, blobs):
                 and area >= 0.42 * w * h and 0.5 <= w / h <= 2.0)
 
 
+def is_illumination_blob(b_vals, c_vals, new_edge_px, bw_, bh_):
+    """Detect local sunlight patches / soft shadows that preserve background texture."""
+    n = len(b_vals)
+    if n < 16:
+        return False
+    perim = max(2 * (bw_ + bh_), 1)
+    edge_ratio = float(new_edge_px) / perim
+    ncc_thr = float(CFG.get("sun_ncc_threshold", 0.82))
+    edge_thr = float(CFG.get("sun_edge_ratio", 0.25))
+    flat_edge_thr = float(CFG.get("sun_flat_edge_ratio", 0.08))
+    if hasattr(b_vals, "mean"):
+        bf = b_vals.astype(np.float32)
+        cf = c_vals.astype(np.float32)
+        mb, mc = float(bf.mean()), float(cf.mean())
+        db, dc = bf - mb, cf - mc
+        sb, sc = float(np.sqrt(np.mean(db * db))), float(np.sqrt(np.mean(dc * dc)))
+        ncc = float(np.mean(db * dc) / (sb * sc)) if sb >= 4.0 and sc >= 4.0 else None
+    else:
+        mb = sum(b_vals) / n
+        mc = sum(c_vals) / n
+        vb = sum((x - mb) ** 2 for x in b_vals) / n
+        vc = sum((x - mc) ** 2 for x in c_vals) / n
+        sb, sc = vb ** 0.5, vc ** 0.5
+        if sb >= 4.0 and sc >= 4.0:
+            cov = sum((x - mb) * (y - mc) for x, y in zip(b_vals, c_vals)) / n
+            ncc = cov / (sb * sc)
+        else:
+            ncc = None
+    if ncc is not None and ncc >= ncc_thr and edge_ratio < edge_thr:
+        return True
+    if edge_ratio < flat_edge_thr and sc < 12.0:
+        return True
+    return False
+
+
 def analyze(img, baselines, mask, weight):
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     sat = float(hsv[:, :, 1].mean())
@@ -492,6 +527,7 @@ def analyze(img, baselines, mask, weight):
 
     n, labels, stats, cents = cv2.connectedComponentsWithStats(comb, 8)
     blobs = []
+    sun_mask = np.zeros((H, W), bool)
     for i in range(1, n):
         x, y, bw_, bh_, area = stats[i]
         ratio = bw_ / max(bh_, 1)
@@ -502,12 +538,21 @@ def analyze(img, baselines, mask, weight):
             continue
         if extent < CFG["min_extent"]:
             continue
+        if mode == "day" and CFG.get("sun_filter", True):
+            comp = labels == i
+            y1, y2 = max(0, int(y) - 2), min(H, int(y + bh_) + 2)
+            x1, x2 = max(0, int(x) - 2), min(W, int(x + bw_) + 2)
+            comp_dil = cv2.dilate(comp[y1:y2, x1:x2].astype(np.uint8), K5) > 0
+            new_edge_px = int(np.count_nonzero(new_edges[y1:y2, x1:x2][comp_dil]))
+            if is_illumination_blob(b8[comp], c8[comp], new_edge_px, int(bw_), int(bh_)):
+                sun_mask |= comp
+                continue
         cx, cy = cents[i]
         wz = float(weight[min(H - 1, int(cy)), min(W - 1, int(cx))])
         blobs.append((int(area), wz, int(x), int(y), int(bw_), int(bh_),
                       float(cx), float(cy)))
 
-    changed = bw > 0
+    changed = (bw > 0) & (~sun_mask)
     score = 100.0 * float(np.sum(changed * weight)) / max(float(np.count_nonzero(mask)), 1)
     candidate = is_candidate(score, blobs)
     # Total changed area (px) of all surviving blobs — a size measure of the
@@ -555,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.3.1")
+            body = dict(st, version="1.3.2")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in

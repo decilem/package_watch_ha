@@ -16,7 +16,7 @@ end = next(i for i, node in enumerate(transition.body)
            and node.targets[0].id == "b")
 transition = compile(ast.Module(transition.body[:end], type_ignores=[]), "doorwatch.py", "exec")
 tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty", "parcel_cleared"))]
+             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty", "parcel_cleared", "is_illumination_blob"))]
 exec(compile(tree, "doorwatch.py", "exec"))
 
 
@@ -256,3 +256,22 @@ class WatchTests(unittest.TestCase):
                 events.append(env["event"])
         self.assertEqual(events, [])
         self.assertGreater(state["score_by_mode"]["night"], 3.0)
+
+    def test_illumination_blob_filter(self):
+        # 1. Sunlight brightening textured tiles: high NCC (~1.0), very few new edges -> filtered.
+        tile = [80 + (i % 10) * 6 for i in range(400)]
+        sunlit = [min(255, int(v * 1.35 + 20)) for v in tile]
+        self.assertTrue(is_illumination_blob(tile, sunlit, new_edge_px=4, bw_=20, bh_=20))
+
+        # 2. Soft shadow on flat surface: almost zero new edges, smooth interior -> filtered.
+        flat_bg = [120] * 400
+        soft_shadow = [85 + (i % 3) for i in range(400)]
+        self.assertTrue(is_illumination_blob(flat_bg, soft_shadow, new_edge_px=2, bw_=20, bh_=20))
+
+        # 3. Real textured parcel replacing tile pattern: low NCC, strong new edges -> kept.
+        parcel = [50 if (i // 20 + i % 20) % 2 == 0 else 190 for i in range(400)]
+        self.assertFalse(is_illumination_blob(tile, parcel, new_edge_px=45, bw_=20, bh_=20))
+
+        # 4. Solid-color parcel bag on flat floor: smooth interior but sharp perimeter edges -> kept.
+        solid_bag = [220] * 400
+        self.assertFalse(is_illumination_blob(flat_bg, solid_bag, new_edge_px=35, bw_=20, bh_=20))
