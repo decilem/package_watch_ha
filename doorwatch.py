@@ -474,7 +474,7 @@ def vlm_verify_parcel(img, kind="arrived", caller=None):
             else:
                 payload = {
                     "model": model,
-                    "max_tokens": 120,
+                    "max_tokens": int(CFG.get("vlm_max_tokens", 1024)),
                     "temperature": 0,
                     "messages": [{
                         "role": "user",
@@ -704,7 +704,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.4.0")
+            body = dict(st, version="1.4.1")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in

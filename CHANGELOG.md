@@ -10,6 +10,12 @@
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-27
+
+- 修复带思考链模型（`ds-fast` / `ds-pro`）因 `max_tokens: 120` 被 `reasoning_content` 占满导致最终 `content` 为空（`bad_json`）的问题：将默认 `vlm_max_tokens` 提升至 `1024`（支持在 `config.json` 配置），确保兜底模型稳定返回严格 JSON。
+- Agent: Antigravity
+- Model: Gemini
+
 ## [1.4.0] - 2026-12-27
 
 - 新增视觉大模型二次复核（`vlm_verify_parcel`）：平时仍由低成本传统差分运行，仅在确认 `arrived` / `more` 推送前调用 `ai-gateway` 视觉模型二次核验地面是否存在真实包裹（严格排除阳光亮斑与阴影）。
