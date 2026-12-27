@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -41,7 +42,8 @@ log = logging.getLogger("doorwatch")
 state_lock = threading.Lock()
 latest = {"jpg": b"", "debug": b"", "score": 0.0, "mode": "unknown",
           "quality": "starting", "candidate": False, "blobs": 0,
-          "sat": 0.0, "last_check": "", "event": "", "grab_source": ""}
+          "sat": 0.0, "last_check": "", "event": "", "grab_source": "",
+          "vlm_last": ""}
 _last_rtsp_digest = None
 
 
@@ -403,6 +405,108 @@ class HAChannel:
 uploader = HAChannel()
 
 
+def load_vlm_key():
+    k = os.environ.get("DOORWATCH_AI_KEY", "").strip()
+    if k:
+        return k
+    p = APP / ".ai_gateway_key"
+    if p.exists():
+        try:
+            return p.read_text("utf-8").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def parse_vlm_result(text):
+    """Extract strict boolean has_parcel result from VLM response text."""
+    if not text or not isinstance(text, str):
+        return None
+    s = text.strip()
+    m = re.search(r"\{[^{}]*\}", s, re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("has_parcel"), bool):
+        return None
+    cnt = obj.get("count", 1 if obj["has_parcel"] else 0)
+    try:
+        cnt = int(cnt)
+    except Exception:
+        cnt = 1 if obj["has_parcel"] else 0
+    reason = str(obj.get("reason", ""))[:40]
+    return {"has_parcel": obj["has_parcel"], "count": cnt, "reason": reason}
+
+
+def vlm_verify_parcel(img, kind="arrived", caller=None):
+    """Second-opinion vision check via ai-gateway with ordered model fallback.
+
+    Returns (allow: bool, summary: str). Fails open when all models fail if
+    vlm_fail_open is True so real parcels are never dropped on gateway outage.
+    """
+    if not CFG.get("vlm_verify", False):
+        return True, "disabled"
+    url = CFG.get("vlm_url", "").strip()
+    models = CFG.get("vlm_models") or ["gemini-4-hydrogen", "ds-fast", "ds-pro"]
+    key = load_vlm_key() if caller is None else "test"
+    if not url or not key:
+        return True, "unconfigured"
+    if caller is None:
+        jpg = encode_jpeg(img, width=int(CFG.get("vlm_image_width", 640)),
+                          quality=int(CFG.get("vlm_jpeg_quality", 78)))
+        b64 = base64.b64encode(jpg).decode("ascii")
+    else:
+        b64 = ""
+    prompt = (
+        "请判断这张家庭门口监控截图的地面或门槛上，是否存在真实的快递包裹、纸箱、快递袋或外卖袋。"
+        "严格忽略阳光亮斑、阴影、地砖反光、门垫和固定门框。"
+        '仅回复严格JSON：{"has_parcel": true或false, "count": 整数, "reason": "10字内说明"}'
+    )
+    timeout = float(CFG.get("vlm_timeout_s", 15))
+    errors = []
+    for model in models:
+        try:
+            if caller is not None:
+                txt = caller(model, prompt, b64)
+            else:
+                payload = {
+                    "model": model,
+                    "max_tokens": 120,
+                    "temperature": 0,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                        ],
+                    }],
+                }
+                req = urllib.request.Request(
+                    url, data=json.dumps(payload).encode("utf-8"),
+                    headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    resp = json.loads(r.read().decode("utf-8", "ignore"))
+                txt = resp["choices"][0]["message"].get("content", "")
+            parsed = parse_vlm_result(txt)
+            if parsed is None:
+                errors.append("%s:bad_json" % model)
+                continue
+            tag = "confirm" if parsed["has_parcel"] else "reject"
+            summary = "%s(%s count=%d: %s)" % (tag, model, parsed["count"], parsed["reason"])
+            log.info("VLM verify [%s] %s", kind, summary)
+            return parsed["has_parcel"], summary
+        except Exception as e:
+            errors.append("%s:%s" % (model, type(e).__name__))
+    summary = "fallback(%s)" % ",".join(errors)
+    log.warning("VLM verify [%s] all models failed: %s", kind, summary)
+    return bool(CFG.get("vlm_fail_open", True)), summary
+
+
 def post_to_ha(payload, retries=3):
     """Fire-and-forget webhook to HA; no token required."""
     url = "http://%s:%s/api/webhook/%s" % (
@@ -600,12 +704,12 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.3.2")
+            body = dict(st, version="1.4.0")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
                          ("score", "mode", "quality", "candidate", "blobs",
-                          "sat", "last_check", "event", "grab_source")})
+                          "sat", "last_check", "event", "grab_source", "vlm_last")})
             self._send(json.dumps(body, ensure_ascii=False).encode(), "application/json")
         elif path in ("/snapshot.jpg", "/snapshot"):
             self._send(snap["jpg"] or b"", "image/jpeg",
@@ -663,6 +767,7 @@ def main():
     freeze_until = 0.0
     last_baseline_save = time.time()
     last_heartbeat = 0.0
+    vlm_reject_until = 0.0
     log.info("doorwatch starting; work=%dx%d roi_px=%d day_base=%s night_base=%s",
              W, H, int(np.count_nonzero(MASK)),
              BASELINES["day"] is not None, BASELINES["night"] is not None)
@@ -727,11 +832,23 @@ def main():
                     STATE["present_streak"] = 0
 
                 cool = now - float(STATE["last_event"]) >= float(CFG["event_min_interval_s"])
-                if STATE["state"] == "absent" and cool and r["candidate"]:
+                if STATE["state"] == "absent" and cool and r["candidate"] and now >= vlm_reject_until:
                     # Stillness-based arrived: a parcel must stay put across a
                     # window of frames, not just score high once (person walking
                     # past would otherwise false-trigger).
                     arrived, areason = confirm_arrived(STATE["history"], now)
+                    if arrived:
+                        vlm_ok, vlm_info = vlm_verify_parcel(img, "arrived")
+                        if vlm_info != "disabled":
+                            with state_lock:
+                                latest["vlm_last"] = vlm_info
+                        if not vlm_ok:
+                            vlm_reject_until = now + float(CFG.get("vlm_reject_cooldown_s", 600))
+                            STATE["history"] = []
+                            STATE["present_streak"] = 0
+                            log.info("Suppressed false arrived via VLM (%s); cooling %.0fs",
+                                     vlm_info, CFG.get("vlm_reject_cooldown_s", 600))
+                            arrived = False
                     if arrived:
                         STATE["state"] = "present"
                         STATE["presence_verified"] = True
@@ -772,7 +889,18 @@ def main():
                                         STATE["score_by_mode"][mode] * 0.9 + r["score"] * 0.1, 3)
                                 if r.get("blob_boxes"):
                                     STATE["parcel_boxes_by_mode"].setdefault(mode, list(r["blob_boxes"]))
-                    if more and cool and STATE["presence_verified"]:
+                    if more and cool and STATE["presence_verified"] and now >= vlm_reject_until:
+                        vlm_ok, vlm_info = vlm_verify_parcel(img, "more")
+                        if vlm_info != "disabled":
+                            with state_lock:
+                                latest["vlm_last"] = vlm_info
+                        if not vlm_ok:
+                            vlm_reject_until = now + float(CFG.get("vlm_reject_cooldown_s", 600))
+                            samples.clear()
+                            log.info("Suppressed false arrived(more) via VLM (%s); cooling %.0fs",
+                                     vlm_info, CFG.get("vlm_reject_cooldown_s", 600))
+                            more = False
+                    if more and cool and STATE["presence_verified"] and now >= vlm_reject_until:
                         samples.clear()
                         # Other modes still describe the old pile.
                         STATE["pile_by_mode"] = {mode: [area, count]}

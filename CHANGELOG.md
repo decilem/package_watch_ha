@@ -10,6 +10,15 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-27
+
+- 新增视觉大模型二次复核（`vlm_verify_parcel`）：平时仍由低成本传统差分运行，仅在确认 `arrived` / `more` 推送前调用 `ai-gateway` 视觉模型二次核验地面是否存在真实包裹（严格排除阳光亮斑与阴影）。
+- 支持有序模型兜底链（默认 `gemini-4-hydrogen` → `ds-fast` → `ds-pro`），单模型不可用或返回非法 JSON 时自动切换；全部不可用时按 `vlm_fail_open` 优雅回退原差分通知。
+- 新增误报拦截防刷冷却（`vlm_reject_cooldown_s`，默认 600 秒）以控制 Token 消耗；凭据通过 `DOORWATCH_AI_KEY` 环境变量或 600 权限的 `.ai_gateway_key`（已加入 `.gitignore`）注入；`/state` 新增 `vlm_last` 状态字段。
+- 新增 `test_vlm_parser_and_fallback` 单元测试，全部 14 项单元测试通过。
+- Agent: Antigravity
+- Model: Gemini
+
 ## [1.3.2] - 2026-12-24
 
 - 新增白天局部光影/阳光斑块物理过滤（`is_illumination_blob`）：对白天候选连通域计算与背景的局部归一化互相关（NCC）及膨胀区域新增 Canny 边缘密度（`new_edges` / 周长）；保留原有地砖纹理的高相关亮斑（`NCC >= 0.82` 且边缘比 `< 0.25`）及平滑柔边阴影（边缘比 `< 0.08` 且内部标准差 `< 12`）直接剔除并从 `changed` / `score` 中扣除；真实纸箱与纯色快递袋均正常保留，夜视模式逻辑不变。

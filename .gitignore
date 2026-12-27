@@ -10,6 +10,7 @@ password.yaml
 passwords.yaml
 secrets.yaml
 .env
+.ai_gateway_key
 
 # Runtime state & logs
 state.json

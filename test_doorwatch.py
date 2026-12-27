@@ -1,12 +1,15 @@
 """Run with python -m unittest, without camera or container dependencies."""
 import ast
 import json
+import logging
+import re
 from pathlib import Path
 import unittest
 
 root = Path(__file__).parent
 CFG = json.loads((root / "config.example.json").read_text())
 W,H = CFG["work"]
+log = logging.getLogger("test_doorwatch")
 tree = ast.parse((root / "doorwatch.py").read_text(encoding="utf8"))
 # Exercise the actual transition block without I/O or notification delivery.
 transition = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
@@ -16,7 +19,7 @@ end = next(i for i, node in enumerate(transition.body)
            and node.targets[0].id == "b")
 transition = compile(ast.Module(transition.body[:end], type_ignores=[]), "doorwatch.py", "exec")
 tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty", "parcel_cleared", "is_illumination_blob"))]
+             and (n.name.startswith("confirm_") or n.name in ("is_candidate", "new_state", "select_pile", "can_count_empty", "parcel_cleared", "is_illumination_blob", "parse_vlm_result", "vlm_verify_parcel"))]
 exec(compile(tree, "doorwatch.py", "exec"))
 
 
@@ -93,7 +96,7 @@ class WatchTests(unittest.TestCase):
                               mode="night", switch=False))
                 r = dict(score=1.59 if visible else 0, candidate=visible, centroid=center, blobs=int(visible), total_area=833)
                 env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h, now=now,
-                           now_str=lambda: str(now), log=logging.getLogger())
+                           now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
                 exec(transition, env)
                 if env["event"]:
                     events.append(env["event"])
@@ -119,7 +122,7 @@ class WatchTests(unittest.TestCase):
             h = state["history"]
             h.append(dict(ts=now, cand=True, usable=True, switch=False, mode="night"))
             env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
-                       now=now, now_str=lambda: str(now), log=logging.getLogger())
+                       now=now, now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
             exec(transition, env)
             if env["event"]:
                 events.append((i, env["event"]))
@@ -208,7 +211,7 @@ class WatchTests(unittest.TestCase):
                      blob_boxes=[[10, 10, 20, 20]] if present_frame else [[80, 80, 25, 25]],
                      changed=grid)
             env = dict(globals(), mode="day", STATE=state, event="", r=r, h=h, now=now,
-                       now_str=lambda: str(now), log=logging.getLogger())
+                       now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
             exec(transition, env)
             if env["event"]:
                 events.append(env["event"])
@@ -250,7 +253,7 @@ class WatchTests(unittest.TestCase):
             h.append(dict(ts=now, mode="night", usable=True, switch=False, cand=True,
                           blobs=3, score=r["score"]))
             env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
-                       now=now, now_str=lambda: str(now), log=logging.getLogger())
+                       now=now, now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
             exec(transition, env)
             if env["event"]:
                 events.append(env["event"])
@@ -275,3 +278,33 @@ class WatchTests(unittest.TestCase):
         # 4. Solid-color parcel bag on flat floor: smooth interior but sharp perimeter edges -> kept.
         solid_bag = [220] * 400
         self.assertFalse(is_illumination_blob(flat_bg, solid_bag, new_edge_px=35, bw_=20, bh_=20))
+
+    def test_vlm_parser_and_fallback(self):
+        self.assertEqual(parse_vlm_result('{"has_parcel": false, "count": 0, "reason": "阳光"}')["has_parcel"], False)
+        self.assertEqual(parse_vlm_result('```json\n{"has_parcel": true, "count": 2, "reason": "纸箱"}\n```')["count"], 2)
+        self.assertIsNone(parse_vlm_result(""))
+        self.assertIsNone(parse_vlm_result("not json"))
+
+        old_cfg = dict(CFG)
+        try:
+            CFG.update(vlm_verify=True, vlm_url="http://test/v1", vlm_models=["gemini-4-hydrogen", "ds-fast", "ds-pro"], vlm_fail_open=True)
+            tried = []
+            def fake_call(model, prompt, b64):
+                tried.append(model)
+                if model == "gemini-4-hydrogen":
+                    raise RuntimeError("503 unavailable")
+                if model == "ds-fast":
+                    return ""
+                return '{"has_parcel": false, "count": 0, "reason": "仅阳光阴影"}'
+            ok, info = vlm_verify_parcel(None, "arrived", caller=fake_call)
+            self.assertFalse(ok)
+            self.assertEqual(tried, ["gemini-4-hydrogen", "ds-fast", "ds-pro"])
+            self.assertIn("reject(ds-pro", info)
+
+            # All models fail -> fail_open returns True.
+            ok2, info2 = vlm_verify_parcel(None, "arrived", caller=lambda m, p, b: (_ for _ in ()).throw(TimeoutError()))
+            self.assertTrue(ok2)
+            self.assertIn("fallback(", info2)
+        finally:
+            CFG.clear()
+            CFG.update(old_cfg)

@@ -65,5 +65,11 @@
   "history_max_frames": 240,
   "baseline_alpha": 0.008,
   "baseline_save_every_s": 600,
-  "upload_every_s": 60
+  "upload_every_s": 60,
+  "vlm_verify": false,
+  "vlm_url": "http://192.168.1.20:4000/v1/chat/completions",
+  "vlm_models": ["gemini-4-hydrogen", "ds-fast", "ds-pro"],
+  "vlm_timeout_s": 15,
+  "vlm_reject_cooldown_s": 600,
+  "vlm_fail_open": true
 }
