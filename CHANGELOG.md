@@ -10,6 +10,14 @@
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-29
+
+- 为「包裹已取走 (`taken`)」事件同样接入视觉模型二次复核（`vlm_verify_parcel(..., "taken")`）：当 VLM 判定地面仍有包裹（`has_parcel: true`）时拦截误报并保持 `present` 状态，进入 600 秒防刷冷却；仅在 VLM 确认地面清空（或全部模型不可用且 `vlm_fail_open`）时放行推送。
+- `confirm_taken()` 新增本地高分底线保护：即使 `blobs == 0`，若 `score >= taken_max_empty_score`（默认 `1.5`）且原包裹框未清空（`not parcel_cleared`），不再误判为空帧。
+- 新增 `test_taken_high_score_floor` 与 `taken` VLM 复核测试，全部 15 项单元测试通过。
+- Agent: Antigravity
+- Model: Gemini
+
 ## [1.4.1] - 2026-12-27
 
 - 修复带思考链模型（`ds-fast` / `ds-pro`）因 `max_tokens: 120` 被 `reasoning_content` 占满导致最终 `content` 为空（`bad_json`）的问题：将默认 `vlm_max_tokens` 提升至 `1024`（支持在 `config.json` 配置），确保兜底模型稳定返回严格 JSON。

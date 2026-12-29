@@ -121,12 +121,14 @@ def confirm_taken(history, now):
         if h["cand"] and not cleared:
             break
         # Never declare taken while blobs remain and the recorded parcel box is not cleared,
-        # or while a substantial blob still sits in the ROI (day or night).
+        # or while a substantial blob or high diff score still sits in the ROI (day or night).
         if not cleared and h.get("blobs", 0):
             if h.get("has_parcel_boxes"):
                 break
             if h["score"] >= CFG.get("hold_score", CFG.get("night_hold_score", 1.0)):
                 break
+        if not cleared and h.get("score", 0) >= CFG.get("taken_max_empty_score", 1.5):
+            break
         if not 0 <= prev - h["ts"] <= gap or h["mode"] != history[-1]["mode"]:
             break
         empty.append(h)
@@ -496,10 +498,14 @@ def vlm_verify_parcel(img, kind="arrived", caller=None):
             if parsed is None:
                 errors.append("%s:bad_json" % model)
                 continue
-            tag = "confirm" if parsed["has_parcel"] else "reject"
+            allow = (not parsed["has_parcel"]) if kind == "taken" else parsed["has_parcel"]
+            if kind == "taken":
+                tag = "confirm_taken" if allow else "reject_taken"
+            else:
+                tag = "confirm" if allow else "reject"
             summary = "%s(%s count=%d: %s)" % (tag, model, parsed["count"], parsed["reason"])
             log.info("VLM verify [%s] %s", kind, summary)
-            return parsed["has_parcel"], summary
+            return allow, summary
         except Exception as e:
             errors.append("%s:%s" % (model, type(e).__name__))
     summary = "fallback(%s)" % ",".join(errors)
@@ -704,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
             st = dict(STATE)
         path = self.path.split("?")[0]
         if path in ("/state", "/state.json"):
-            body = dict(st, version="1.4.1")
+            body = dict(st, version="1.4.2")
             body.pop("history", None)  # keep /state lightweight
             body.pop("area_samples", None)
             body.update({k: snap[k] for k in
@@ -768,6 +774,7 @@ def main():
     last_baseline_save = time.time()
     last_heartbeat = 0.0
     vlm_reject_until = 0.0
+    vlm_taken_reject_until = 0.0
     log.info("doorwatch starting; work=%dx%d roi_px=%d day_base=%s night_base=%s",
              W, H, int(np.count_nonzero(MASK)),
              BASELINES["day"] is not None, BASELINES["night"] is not None)
@@ -915,6 +922,23 @@ def main():
                                  STATE["event_seq"], mreason)
                     confirmed, reason = confirm_taken(STATE["history"], now)
                     STATE["taken_reason"] = reason
+                    if confirmed and STATE["presence_verified"]:
+                        if now < vlm_taken_reject_until:
+                            confirmed = False
+                            STATE["taken_reason"] = "vlm_taken_cooldown"
+                        else:
+                            vlm_ok, vlm_info = vlm_verify_parcel(img, "taken")
+                            if vlm_info != "disabled":
+                                with state_lock:
+                                    latest["vlm_last"] = vlm_info
+                            if not vlm_ok:
+                                vlm_taken_reject_until = now + float(CFG.get("vlm_reject_cooldown_s", 600))
+                                STATE["history"] = []
+                                STATE["absent_streak"] = 0
+                                STATE["taken_reason"] = "vlm_still_present"
+                                log.info("Suppressed false taken via VLM (%s); cooling %.0fs",
+                                         vlm_info, CFG.get("vlm_reject_cooldown_s", 600))
+                                confirmed = False
                     if confirmed:
                         STATE["state"] = "absent"
                         if STATE["presence_verified"]:

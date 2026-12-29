@@ -96,7 +96,8 @@ class WatchTests(unittest.TestCase):
                               mode="night", switch=False))
                 r = dict(score=1.59 if visible else 0, candidate=visible, centroid=center, blobs=int(visible), total_area=833)
                 env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h, now=now,
-                           now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
+                           now_str=lambda: str(now), log=logging.getLogger(),
+                           vlm_reject_until=0.0, vlm_taken_reject_until=0.0, img=None)
                 exec(transition, env)
                 if env["event"]:
                     events.append(env["event"])
@@ -122,7 +123,8 @@ class WatchTests(unittest.TestCase):
             h = state["history"]
             h.append(dict(ts=now, cand=True, usable=True, switch=False, mode="night"))
             env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
-                       now=now, now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
+                       now=now, now_str=lambda: str(now), log=logging.getLogger(),
+                       vlm_reject_until=0.0, vlm_taken_reject_until=0.0, img=None)
             exec(transition, env)
             if env["event"]:
                 events.append((i, env["event"]))
@@ -211,7 +213,8 @@ class WatchTests(unittest.TestCase):
                      blob_boxes=[[10, 10, 20, 20]] if present_frame else [[80, 80, 25, 25]],
                      changed=grid)
             env = dict(globals(), mode="day", STATE=state, event="", r=r, h=h, now=now,
-                       now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
+                       now_str=lambda: str(now), log=logging.getLogger(),
+                       vlm_reject_until=0.0, vlm_taken_reject_until=0.0, img=None)
             exec(transition, env)
             if env["event"]:
                 events.append(env["event"])
@@ -253,7 +256,8 @@ class WatchTests(unittest.TestCase):
             h.append(dict(ts=now, mode="night", usable=True, switch=False, cand=True,
                           blobs=3, score=r["score"]))
             env = dict(globals(), mode="night", STATE=state, event="", r=r, h=h,
-                       now=now, now_str=lambda: str(now), log=logging.getLogger(), vlm_reject_until=0.0, img=None)
+                       now=now, now_str=lambda: str(now), log=logging.getLogger(),
+                       vlm_reject_until=0.0, vlm_taken_reject_until=0.0, img=None)
             exec(transition, env)
             if env["event"]:
                 events.append(env["event"])
@@ -305,6 +309,22 @@ class WatchTests(unittest.TestCase):
             ok2, info2 = vlm_verify_parcel(None, "arrived", caller=lambda m, p, b: (_ for _ in ()).throw(TimeoutError()))
             self.assertTrue(ok2)
             self.assertIn("fallback(", info2)
+
+            # Taken verification: parcel still present -> allow=False; empty -> allow=True.
+            allow_t1, info_t1 = vlm_verify_parcel(None, "taken", caller=lambda m, p, b: '{"has_parcel": true, "count": 1, "reason": "纸箱仍在"}')
+            self.assertFalse(allow_t1)
+            self.assertIn("reject_taken(", info_t1)
+            allow_t2, info_t2 = vlm_verify_parcel(None, "taken", caller=lambda m, p, b: '{"has_parcel": false, "count": 0, "reason": "已清空"}')
+            self.assertTrue(allow_t2)
+            self.assertIn("confirm_taken(", info_t2)
         finally:
             CFG.clear()
             CFG.update(old_cfg)
+
+    def test_taken_high_score_floor(self):
+        # 2026-12-29 10:18 regression: score=2.96 with blobs=0 and parcel_cleared=False must NOT trigger taken.
+        step = CFG["grab_interval_s"]
+        n_tak = max(CFG["taken_min_usable"], CFG["taken_min_span_s"] // step + 1)
+        h = [dict(ts=i * step, mode="day", usable=True, switch=False, cand=False,
+                  blobs=0, score=2.96, parcel_cleared=False) for i in range(n_tak)]
+        self.assertFalse(confirm_taken(h, (n_tak - 1) * step)[0])
